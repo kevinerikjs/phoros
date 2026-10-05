@@ -14,8 +14,11 @@ str0m = { version = "0.23", default-features = false, features = ["apple-crypto"
 str0m-apple-crypto = "0.6"
 
 # str0m 0.23.1 with one phoros patch: the NACK interval is configurable (vendor/str0m).
+# apple-cryptokit-rs 0.2.1 with one phoros patch: its CryptoKit Swift shim also builds for
+# tvOS, which upstream skips (vendor/apple-cryptokit-rs/build.rs, BEAM-114).
 [patch.crates-io]
 str0m = { path = "vendor/str0m" }
+apple-cryptokit-rs = { path = "vendor/apple-cryptokit-rs" }
 
 
 [profile.release]
