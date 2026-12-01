@@ -222,6 +222,7 @@ JSON object. `type` is required. Every other key is optional and omitted when no
 | `supportsPointer` | bool | pair_success, auth_success | host acts on `media_key.pointer` and `click.count`. Absent means the client sends single clicks only. Added in package 1.5.0 |
 | `maximumVideoDimension` | number | pair_success, auth_success | the longest pixel edge of the display the host streams. A client hides presets bigger than this. Absent means the client assumes 1920 and offers nothing above 1080p. Added in package 1.6.0 |
 | `supportsEncryption` | bool | pair_success, auth_success | host accepts `secure_hello`. A client that has seen it should remember it for that host and refuse plaintext from then on. Added in package 1.7.0 |
+| `hostPlatform` | string | pair_success, auth_success | the host's operating system: `windows` from Beacon for Windows. Absent means macOS. For labels only (Ctrl, Alt, Win instead of ⌘, ⌥, ⌃); the wire is the same. Added in package 1.8.0 |
 
 Codec lists are strings, not enums. An unknown future codec then cannot fail decoding of the message that carries the credentials. Receivers ignore unknown names.
 

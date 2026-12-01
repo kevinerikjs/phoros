@@ -57,6 +57,9 @@ public struct PeerCapabilities: Equatable, Sendable {
     /// The peer accepts an encrypted connection (`secure_hello`).
     public var supportsEncryption: Bool
 
+    /// The host's operating system (`"windows"`), nil for a Mac or an older host.
+    public var hostPlatform: String?
+
     /// The highest video frame rate the peer asked for, or `nil` for the
     /// preset's own rate. See `PairingMessage.maximumFrameRate`.
     public var maximumFrameRate: Double?
@@ -80,6 +83,7 @@ public struct PeerCapabilities: Equatable, Sendable {
         supportsPointer = message.supportsPointer ?? false
         supportsClockSync = message.supportsClockSync ?? false
         supportsEncryption = message.supportsEncryption ?? false
+        hostPlatform = message.hostPlatform
         maximumFrameRate = message.maximumFrameRate.flatMap { $0 > 0 ? $0 : nil }
     }
 

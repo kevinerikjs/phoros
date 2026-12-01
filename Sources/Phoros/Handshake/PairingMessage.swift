@@ -138,6 +138,12 @@ public struct PairingMessage: Codable, Equatable, Sendable {
     /// host and refuse plaintext from then on.
     public var supportsEncryption: Bool?
 
+    /// The host's operating system: `"windows"` from Beacon for Windows, absent from
+    /// Beacon for Mac (absent means macOS). A client uses it for labels, such as Ctrl,
+    /// Alt and Win on the key row instead of ⌘, ⌥ and ⌃. Sent on `.pairSuccess` and
+    /// `.authSuccess`. Added in package 1.8.0.
+    public var hostPlatform: String?
+
     /// Buttons the host would like the client to show, in order. Absent means
     /// the client shows its built-in media keys.
     public var controls: [ControlButton]?
@@ -203,7 +209,8 @@ public struct PairingMessage: Codable, Equatable, Sendable {
         maximumFrameRate: Double? = nil,
         supportsPointer: Bool? = nil,
         maximumVideoDimension: Int? = nil,
-        supportsEncryption: Bool? = nil
+        supportsEncryption: Bool? = nil,
+        hostPlatform: String? = nil
     ) {
         self.type = type
         self.deviceName = deviceName
@@ -229,6 +236,7 @@ public struct PairingMessage: Codable, Equatable, Sendable {
         self.supportsPointer = supportsPointer
         self.maximumVideoDimension = maximumVideoDimension
         self.supportsEncryption = supportsEncryption
+        self.hostPlatform = hostPlatform
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -244,6 +252,7 @@ public struct PairingMessage: Codable, Equatable, Sendable {
         case supportsPointer
         case maximumVideoDimension
         case supportsEncryption
+        case hostPlatform
     }
 }
 
