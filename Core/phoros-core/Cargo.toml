@@ -9,7 +9,17 @@ description = "The realtime core behind Phoros 2: a sans-IO state machine with a
 name = "phoros_core"
 crate-type = ["staticlib", "rlib"]
 
+[features]
+# Pure-Rust DTLS/SRTP for platforms without CryptoKit: Beacon for Windows enables it
+# (BEAM-150). Apple builds don't need it. With it on an Apple platform, PHOROS_CRYPTO=rust
+# picks it per peer, which is how the tests run a Rust-crypto host against a CryptoKit client.
+rust-crypto = ["dep:str0m-rust-crypto", "str0m/rust-crypto"]
+
 [dependencies]
+str0m = { version = "0.23", default-features = false }
+str0m-rust-crypto = { version = "0.6", optional = true }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
 str0m = { version = "0.23", default-features = false, features = ["apple-crypto"] }
 str0m-apple-crypto = "0.6"
 

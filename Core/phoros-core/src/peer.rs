@@ -205,6 +205,23 @@ unsafe fn cstr(p: *const c_char) -> Option<String> {
     CStr::from_ptr(p).to_str().ok().map(|s| s.to_string())
 }
 
+#[cfg(not(any(target_vendor = "apple", feature = "rust-crypto")))]
+compile_error!("phoros-core needs CryptoKit (Apple platforms) or the `rust-crypto` feature (BEAM-150)");
+
+/// DTLS/SRTP crypto for a new peer (BEAM-150): CryptoKit on Apple platforms, pure Rust
+/// elsewhere. With `rust-crypto` on an Apple platform, `PHOROS_CRYPTO=rust` picks Rust for
+/// this peer, so one process can test a Windows-style host against an iPhone-style client.
+fn crypto_provider() -> str0m::crypto::CryptoProvider {
+    #[cfg(all(target_vendor = "apple", feature = "rust-crypto"))]
+    if std::env::var("PHOROS_CRYPTO").as_deref() == Ok("rust") {
+        return str0m_rust_crypto::default_provider();
+    }
+    #[cfg(target_vendor = "apple")]
+    { str0m_apple_crypto::default_provider() }
+    #[cfg(not(target_vendor = "apple"))]
+    { str0m_rust_crypto::default_provider() }
+}
+
 /// Creates a peer bound (logically) to `local_addr` ("ip:port"). A host runs ICE lite and
 /// answers DTLS; a client controls ICE and starts DTLS. `owns_socket` = design B: the core
 /// binds the address itself and runs its own thread; feed and poll are then not used.
@@ -215,7 +232,7 @@ pub unsafe extern "C" fn phoros_peer_create(
 ) -> *mut PhorosPeer {
     let Some(addr) = cstr(local_addr).and_then(|s| s.parse::<SocketAddr>().ok()) else { return std::ptr::null_mut() };
     let built = guard(|| {
-        let provider = Arc::new(str0m_apple_crypto::default_provider());
+        let provider = Arc::new(crypto_provider());
         // NACKs go out as soon as a gap is seen (str0m's default waits up to 33 ms); the
         // interval is a phoros patch on the vendored crate. PHOROS_NACK_MS overrides.
         let nack_ms: u64 = std::env::var("PHOROS_NACK_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
