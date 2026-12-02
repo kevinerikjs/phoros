@@ -8,6 +8,8 @@ One reliable, ordered byte stream per session (TCP in the reference apps). The h
 
 Since 1.4.2 a host may additionally offer a UDP transport that carries media and input once it connects. This document describes the byte stream, which every peer speaks. The UDP wire and the two messages that set it up are in [realtime.md](realtime.md).
 
+Since 1.8.0 the byte stream can also run over a WebSocket (Beam Anywhere, through the Anywhere server). The stream is cut into binary WebSocket messages of at most 64 KiB wherever it falls, so message boundaries carry no meaning, and the receiver joins them back into one stream before reading frames. Text messages on that WebSocket are the server's own control channel (JSON) and are never part of the stream. Everything below, encryption included, is the same on both. `PhorosConnection(pipe:)` and `PhorosWebSocketPipe` implement it.
+
 The stream carries **frames**. A frame is a 4-byte length followed by that many bytes:
 
 ```
@@ -223,6 +225,7 @@ JSON object. `type` is required. Every other key is optional and omitted when no
 | `maximumVideoDimension` | number | pair_success, auth_success | the longest pixel edge of the display the host streams. A client hides presets bigger than this. Absent means the client assumes 1920 and offers nothing above 1080p. Added in package 1.6.0 |
 | `supportsEncryption` | bool | pair_success, auth_success | host accepts `secure_hello`. A client that has seen it should remember it for that host and refuse plaintext from then on. Added in package 1.7.0 |
 | `hostPlatform` | string | pair_success, auth_success | the host's operating system: `windows` from Beacon for Windows. Absent means macOS. For labels only (Ctrl, Alt, Win instead of ⌘, ⌥, ⌃); the wire is the same. Added in package 1.8.0 |
+| `anywhereHost` | string | pair_success, auth_success | the host's Beam Anywhere ID (32 lowercase hex characters). A client with Beam Anywhere stores it per host and connects through the Anywhere server with it. Absent means the host does not support Beam Anywhere. Added in package 1.8.0 |
 
 Codec lists are strings, not enums. An unknown future codec then cannot fail decoding of the message that carries the credentials. Receivers ignore unknown names.
 
@@ -264,9 +267,10 @@ JSON object with `type` and, for some types, `payload`. The client sends it bare
 | `media_key` | client → host | see below |
 | `clock_probe` | client → host | `{"id", "sentAt"}`. Only if host `supportsClockSync`. Added in package 1.4.0 |
 | `clock_reply` | host → client | `{"id", "sentAt", "receivedAt", "repliedAt"}`. Added in package 1.4.0 |
-| `transport_offer` | host → client | `{"kind", "address", "info", "hostMicros"?}`. A second transport the client may accept. Added in package 1.4.2 |
+| `transport_offer` | host → client | `{"kind", "address", "info", "hostMicros"?, "candidates"?}`. A second transport the client may accept. Added in package 1.4.2, `candidates` in 1.8.0 |
 | `transport_answer` | client → host | the same shape, the client's side of it. Added in package 1.4.2 |
 | `transport_fallback` | host → client | none. Media and input are back on this connection. Added in package 1.4.2 |
+| `anywhere_enable` | client → host | `{"enabled": bool}`. A paired device with Beam Anywhere asks the host to stay registered with the Anywhere server. Only to a host that sent `anywhereHost`. Added in package 1.8.0 |
 
 Preset names: `auto`, `360p30`, `480p30`, `720p30`, `720p60`, `1080p30`, `1080p60`, and since 1.6.0 `1440p30`, `1440p60`, `2160p30`, `2160p60`, `native30` and `native60`. A native preset streams at the host display's own resolution. Which presets `auto` moves between is up to the host; Beacon keeps it at 1080p or below.
 
@@ -284,7 +288,23 @@ One exchange samples the offset between the two clocks, as in NTP. `sentAt` is t
 
 `address` is where to send. `info` is the peer's ICE credentials and DTLS fingerprint, three lines. `hostMicros` is the host's media clock when the offer left, which lets the receiver put the offered transport's reduced timestamps back on the full timeline.
 
-`transport_answer` is the client's half, with its own address and info. `transport_fallback` has no payload and means the host has stopped using the offered transport for this session. See [realtime.md](realtime.md).
+`candidates` (since 1.8.0, optional) lists the sender's ICE candidates, each `"<typ> <ip:port>"` with `typ` one of `host`, `srflx` or `relay`:
+
+```json
+{"type": "transport_offer", "payload": {"kind": "rtc2", "address": "192.168.1.2:7981", "info": "ufrag\npass\nfingerprint", "hostMicros": 1758484812345678, "candidates": ["host 192.168.1.2:7981", "srflx 203.0.113.4:61000", "relay 104.30.148.39:63105"]}}
+```
+
+It is omitted when the sender has none to offer, and `address` stays the first host candidate, so a peer that predates the list connects exactly as before. A receiver that cannot read the list (not an array of strings) drops it and keeps the rest of the offer, and skips a candidate whose type it does not know.
+
+`transport_answer` is the client's half, with its own address, info and candidates. `transport_fallback` has no payload and means the host has stopped using the offered transport for this session. See [realtime.md](realtime.md).
+
+### anywhere_enable
+
+```json
+{"type": "anywhere_enable", "payload": {"enabled": true}}
+```
+
+A paired device that has Beam Anywhere sends it after signing in to a host that sent `anywhereHost`. The host persists "enabled" and stays registered with the Anywhere server. `false` from one device does not unregister the host, because other devices may still use it; only the host's own setting does.
 
 ### media_key
 

@@ -64,6 +64,44 @@ tcp.sendControl(.transportAnswer(TransportOffer(kind: "rtc2", address: "\(myIP):
 
 A client that does not implement this ignores an unknown control message and stays on TCP, which is rule 4 of [compatibility.md](compatibility.md) doing its job. `kind` is checked so a future third transport can use the same two messages.
 
+## ICE servers, candidates and the relay
+
+Since 1.8.0 a peer can reach the other side across the internet (Beam Anywhere). The v1 connection then runs over a WebSocket through the Anywhere server instead of TCP (see "Byte pipes" in [wire-format.md](wire-format.md#transport)), and rtc2 needs addresses the other side can reach. Three things make that work:
+
+- **ICE servers.** `setICEServers(json:)` before `runOwnSocket` takes the WebRTC list the Anywhere server hands out, `[{"urls": [...], "username": ..., "credential": ...}]`. The core uses `stun:` URLs and `turn:` URLs over UDP and skips TURN over TCP or TLS. With servers set, the peer's own socket (the one that carries media) sends a STUN Binding request for a server-reflexive candidate and a TURN Allocate for a relay candidate.
+- **Candidates.** Gathering finishes when every server has answered, or 1.5 s after `runOwnSocket` with whatever it has. `waitForCandidates()` blocks until then, `PeerEvent.gathered` says the same without blocking, and `localCandidates` returns the list, each `"<typ> <ip:port>"` with `typ` one of `host`, `srflx`, `relay`. It travels in `TransportOffer.candidates`. The receiver adds it with `addRemoteCandidates` after `setRemote`. `address` stays the first host candidate, so an older peer still connects on a LAN.
+- **The relay.** str0m treats the relay candidate as one of its own addresses. When ICE sends from it, the core wraps the datagram for the TURN server: a Send indication until a channel is bound to that peer, ChannelData after. Inbound ChannelData and Data indications are unwrapped and handed to str0m as if they had arrived from the peer. The core creates a permission for every remote candidate's IP, binds a channel per peer on first use, and refreshes the allocation, the permissions and the channels before they expire. Destroying the peer frees the allocation with a zero-lifetime Refresh.
+
+```swift
+// host, when the Anywhere server announced a session with its iceServers
+peer.setICEServers(json: iceServersJSON)
+guard peer.runOwnSocket() == 0 else { return }
+peer.waitForCandidates()                                         // at most 1.5 s, off the main thread
+tcp.sendControl(.transportOffer(TransportOffer(
+    kind: "rtc2", address: "\(localIP):7981", info: peer.localInfo,
+    hostMicros: CMClockGetTime(CMClockGetHostTimeClock()).phorosMicroseconds,
+    candidates: peer.localCandidates
+)))
+
+// client, on the offer
+peer.setICEServers(json: iceServersJSON)                         // from the server's ready message
+guard peer.runOwnSocket() == 0 else { return }
+peer.setRemote(info: offer.info, address: offer.address, nowMicros: 0)
+peer.addRemoteCandidates(offer.candidates ?? [])
+peer.waitForCandidates()
+tcp.sendControl(.transportAnswer(TransportOffer(kind: "rtc2", address: "\(myIP):7982", info: peer.localInfo, candidates: peer.localCandidates)))
+
+// host, on the answer
+peer.setRemote(info: answer.info, address: answer.address, nowMicros: 0)
+peer.addRemoteCandidates(answer.candidates ?? [])
+```
+
+ICE checks every pair and nominates the best that works: host to host, then a server-reflexive path punched through both NATs, then the relay. A host with ICE servers set runs full ICE (controlled) instead of ICE lite, because a lite agent has host candidates only and never sends a check, and hole punching needs checks from both sides.
+
+`iceStats` says what was picked. `pathType` is the selected pair's local candidate type (`host`, `srflx`, `prflx`, `relay`) and `remotePathType` the remote one's. `relayedBytesSent` counts the wire bytes this peer sent through its own allocation, including the connectivity checks on relay pairs, and `remoteRelayBytesSent` the bytes it sent straight to the other side's relay candidate, which that side's TURN server carries. `relayedBytes` is the usage number: the bytes this peer sent on the selected pair while either end of it is a relay candidate, which is what a TURN server carried and Cloudflare bills, in this peer's direction (with TURN framing when the relay is this peer's own). `isRelayed` is true when either side's relay carries the stream. The local type comes from the pair the media actually uses: the relay when it leaves from the relay address, `host` when it goes to the other side's host candidate, otherwise `srflx` (or `prflx` when no server-reflexive address was gathered).
+
+Without ICE servers nothing changes: one host candidate, ICE lite on the host, the same datagrams on the wire. LAN sessions never set them.
+
 ## Lanes
 
 Video is RTP on its own SSRC, not a data channel. Everything else is SCTP, in three pre-negotiated channels with the same ids on both sides:
@@ -126,6 +164,8 @@ PHOROS_CORE_LOCAL=1 swift test      # links what you just built instead of the r
 cd Core/phoros-core && cargo test   # the Rust suite, including a two-peer ICE-to-media loopback
 ```
 
+The relay tests (`tests/turn_relay.rs`) run against a small TURN server inside the test by default. `PHOROS_TEST_TURN=<ip:port>` with `PHOROS_TEST_TURN_USER` and `PHOROS_TEST_TURN_PASS` runs them against a real one such as coturn, and `PHOROS_TEST_ICE_JSON_FILE` against any `iceServers` JSON, such as Cloudflare Realtime's (with `PHOROS_TEST_BIND_IP` set to the machine's LAN address, since a socket on 127.0.0.1 cannot reach the internet). The file's header has the coturn command line.
+
 The crate vendors [str0m](https://github.com/algesten/str0m) with two changes: a configurable minimum NACK interval, and a pacer that never holds a packet. The pacer exists to smooth a congestion-controlled stream across a wide-area path. On one Wi-Fi hop it added 100 to 1000 ms of jitter for no benefit.
 
 [Core/README.md](../Core/README.md) documents the C ABI and what it guarantees at the boundary.
@@ -145,3 +185,5 @@ The core reads a handful of environment variables, for experiments and for the r
 | `PHOROS_DROP` | 0 | Drops this percentage of outbound datagrams, for testing repair. |
 | `PHOROS_DELAY_US` | 0 | Holds every outbound datagram this long, for testing one-way delay. |
 | `PHOROS_STOP_AFTER_MS` | off | Stops the socket loop after this long, for testing the fallback path. |
+| `PHOROS_ICE_POLICY` | off | `relay`: with ICE servers set, use only the relay candidate (WebRTC's `iceTransportPolicy: "relay"`), for testing the TURN path. |
+| `PHOROS_ICE_TRACE` | off | With ICE servers set, prints every connectivity check and every change of the pair in use to stderr. |

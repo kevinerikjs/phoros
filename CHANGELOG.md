@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.8.0
+
+Protocol version stays 1. Additive on the wire. Two source changes for exhaustive switches.
+
+- Beam Anywhere (BEAM-154). A paired device can reach its host from any network through the Anywhere server, with rtc2 media direct through NAT or through TURN.
+  - Wire: `anywhereHost` on `pair_success` and `auth_success` (`PairingMessage`, `PeerCapabilities`); `ControlMessage.anywhereEnable(enabled:)` (`anywhere_enable`); `TransportOffer.candidates`, the ICE candidates as `"<typ> <ip:port>"`, encoded only when set and dropped rather than fatal when malformed. All three are optional and ignorable, pinned by fixture tests. See [wire-format.md](docs/wire-format.md).
+  - `PhorosCore`: `RealtimePeer.setICEServers(json:)` (WebRTC `iceServers` JSON, before `runOwnSocket`), `waitForCandidates(timeout:)`, `localCandidates`, `addRemoteCandidates(_:)`, `iceStats` (`RealtimeICEStats`: `pathType`, `remotePathType`, `relayedBytes` (bytes sent on the selected pair while either end is a relay, the usage number), `relayedBytesSent`, `remoteRelayBytesSent`, `isRelayed`), and `PeerEvent.gathered(candidates:)`. The core's own socket does STUN for a server-reflexive candidate and TURN over UDP for a relay candidate (long-term credentials, permissions, channels, refreshes, deallocation on destroy). A host with ICE servers runs full ICE instead of ICE lite. Without ICE servers nothing changes. See [realtime.md](docs/realtime.md#ice-servers-candidates-and-the-relay).
+  - C ABI: `phoros_peer_set_ice_servers`, `phoros_peer_wait_gathered`, `phoros_peer_local_candidates`, `phoros_peer_add_remote_candidates`, `phoros_peer_ice_stats`, `PHOROS_PEER_EVENT_GATHERED`, `PHOROS_ERR_INVALID`.
+  - `PhorosNetwork`: `PhorosConnection(pipe:)` runs the v1 connection over any `PhorosBytePipe`, with the same framing, encryption and callbacks; TCP is unchanged and the existing initializers keep working. `PhorosWebSocketPipe` is the Anywhere one: binary messages of at most 64 KiB, the stream joined back on receive, text messages to `onText`, `sendText`, custom request headers, and `readyMessageType` to hold writes until the server's ready message.
+- `hostPlatform` on `pair_success` and `auth_success` (BEAM-76): `windows` from Beacon for Windows, absent from a Mac.
+- `phoros-core` builds off Apple platforms with the `rust-crypto` feature (BEAM-150), for Beacon for Windows.
+- Source changes: `ControlMessage` has a new case, `.anywhereEnable`, and `PhorosConnectionEnd` has `.pipeClosed(code:reason:)`. A switch over either that lists every case needs one more. `PeerEvent` has `.gathered(candidates:)`.
+- The vendored apple-cryptokit-rs also finds the library where Xcode 27's `swift build` puts it.
+
 ## 1.7.0
 
 Protocol version stays 1. Additive on the wire. One source change for exhaustive switches.
