@@ -179,11 +179,16 @@ public enum InputReplay {
     /// `count` 2 or 3 marks the click as the second or third of a multi-click,
     /// which is what makes apps treat it as a double- or triple-click.
     public static func click(at point: CGPoint, right: Bool = false, count: Int = 1) {
+        click(at: point, button: right ? .right : .left, count: count)
+    }
+
+    /// Move the pointer to `point` and click `button`, which may be the middle button.
+    public static func click(at point: CGPoint, button wireButton: PointerButton, count: Int = 1) {
         queue.async {
             guard let source = CGEventSource(stateID: .hidSystemState) else { return }
-            let button: CGMouseButton = right ? .right : .left
-            let down: CGEventType = right ? .rightMouseDown : .leftMouseDown
-            let up: CGEventType = right ? .rightMouseUp : .leftMouseUp
+            let button = wireButton.cgButton
+            let down = wireButton.downType
+            let up = wireButton.upType
             let clickState = Int64(max(1, min(count, 3)))
             if clickState == 1 {
                 CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: button)?.post(tap: .cghidEventTap)
@@ -199,36 +204,54 @@ public enum InputReplay {
     }
 
     /// The button a pointer drag is holding down, if any. Only touched on `queue`.
-    private static var heldButton: CGMouseButton?
+    private static var heldButton: PointerButton?
+    /// The click state the held button went down with, repeated on its release.
+    private static var heldClickState: Int64 = 1
+    /// Where the last pointer event was posted, for the move deltas. Only touched on `queue`.
+    private static var lastPointerLocation: CGPoint?
 
     /// Press a mouse button at `point` and keep it down (the start of a drag).
     public static func pointerDown(at point: CGPoint, right: Bool = false) {
+        pointerDown(at: point, button: right ? .right : .left)
+    }
+
+    /// Press `button` at `point` and keep it down. `count` 2 or 3 marks the press as the
+    /// second or third of a multi-click; a desktop viewer sends its own count, so the press
+    /// goes down at once without the hover a phone tap gets first.
+    public static func pointerDown(at point: CGPoint, button: PointerButton, count: Int? = nil) {
         queue.async {
             if heldButton != nil { releaseHeldButton(at: point) }
             guard let source = CGEventSource(stateID: .hidSystemState) else { return }
-            let button: CGMouseButton = right ? .right : .left
-            CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: button)?.post(tap: .cghidEventTap)
-            Thread.sleep(forTimeInterval: 0.02)
-            let event = CGEvent(mouseEventSource: source, mouseType: right ? .rightMouseDown : .leftMouseDown,
-                                mouseCursorPosition: point, mouseButton: button)
-            event?.setIntegerValueField(.mouseEventClickState, value: 1)
+            if count == nil {
+                CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: button.cgButton)?.post(tap: .cghidEventTap)
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            let clickState = Int64(max(1, min(count ?? 1, 3)))
+            let event = CGEvent(mouseEventSource: source, mouseType: button.downType,
+                                mouseCursorPosition: point, mouseButton: button.cgButton)
+            event?.setIntegerValueField(.mouseEventClickState, value: clickState)
             event?.post(tap: .cghidEventTap)
             heldButton = button
+            heldClickState = clickState
+            lastPointerLocation = point
         }
     }
 
-    /// Move the pointer while a button is held (a drag), or plainly if none is.
+    /// Move the pointer while a button is held (a drag), or plainly if none is. A desktop
+    /// viewer's `hover` lands here too.
     public static func pointerMove(to point: CGPoint) {
         queue.async {
             guard let source = CGEventSource(stateID: .hidSystemState) else { return }
-            let type: CGEventType
-            switch heldButton {
-            case .left?: type = .leftMouseDragged
-            case .right?: type = .rightMouseDragged
-            default: type = .mouseMoved
+            let type = heldButton?.draggedType ?? .mouseMoved
+            let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point,
+                                mouseButton: heldButton?.cgButton ?? .left)
+            // Relative motion too, for apps and games that read deltas rather than positions.
+            if let last = lastPointerLocation {
+                event?.setIntegerValueField(.mouseEventDeltaX, value: Int64((point.x - last.x).rounded()))
+                event?.setIntegerValueField(.mouseEventDeltaY, value: Int64((point.y - last.y).rounded()))
             }
-            CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point,
-                    mouseButton: heldButton ?? .left)?.post(tap: .cghidEventTap)
+            event?.post(tap: .cghidEventTap)
+            lastPointerLocation = point
         }
     }
 
@@ -249,11 +272,75 @@ public enum InputReplay {
     private static func releaseHeldButton(at point: CGPoint) {
         guard let button = heldButton,
               let source = CGEventSource(stateID: .hidSystemState) else { return }
-        let event = CGEvent(mouseEventSource: source, mouseType: button == .right ? .rightMouseUp : .leftMouseUp,
-                            mouseCursorPosition: point, mouseButton: button)
-        event?.setIntegerValueField(.mouseEventClickState, value: 1)
+        let event = CGEvent(mouseEventSource: source, mouseType: button.upType,
+                            mouseCursorPosition: point, mouseButton: button.cgButton)
+        event?.setIntegerValueField(.mouseEventClickState, value: heldClickState)
         event?.post(tap: .cghidEventTap)
         heldButton = nil
+        heldClickState = 1
+        lastPointerLocation = point
+    }
+
+    // MARK: Physical keys (MediaKeyCommand.keyEvent)
+
+    /// Keys a desktop viewer holds down, by HID usage. Only touched on `queue`.
+    private static var heldKeys: Set<Int> = []
+
+    /// One physical key from a desktop viewer going down or up, as
+    /// `MediaKeyCommand.keyEvent` carries it. The usage becomes a macOS key code through
+    /// `HIDKeyboard`, so this Mac's keyboard layout picks the character. A modifier is
+    /// posted as the flags-changed event a real modifier key produces, with the full set
+    /// of held modifiers (left and right told apart); every other key carries the held
+    /// modifiers as flags. A `down` for a key already held is an autorepeat. An `up` for a
+    /// key that is not held is ignored, so a lost `down` cannot leave a stray release.
+    /// Returns false for a usage a Mac keyboard has no key for.
+    @discardableResult
+    public static func keyEvent(usage: Int, down: Bool) -> Bool {
+        guard let code = HIDKeyboard.macKeyCode(forUsage: usage) else { return false }
+        queue.async { postKeyEvent(usage: usage, code: code, down: down) }
+        return true
+    }
+
+    /// Releases every key a desktop viewer left held, modifiers last. Call it when the
+    /// session ends, so nothing stays down on the Mac.
+    public static func releaseAllKeys() {
+        queue.async {
+            let keys = heldKeys
+            for usage in keys.sorted() where !KeyEvent.modifierUsages.contains(usage) {
+                if let code = HIDKeyboard.macKeyCode(forUsage: usage) { postKeyEvent(usage: usage, code: code, down: false) }
+            }
+            for usage in keys.sorted() where KeyEvent.modifierUsages.contains(usage) {
+                if let code = HIDKeyboard.macKeyCode(forUsage: usage) { postKeyEvent(usage: usage, code: code, down: false) }
+            }
+            heldKeys.removeAll()
+        }
+    }
+
+    /// The flags the held modifier keys add up to: device-independent and left/right bits.
+    private static var heldModifierFlags: CGEventFlags {
+        var raw: UInt64 = 0
+        for usage in heldKeys {
+            if let modifier = HIDKeyboard.modifier(forUsage: usage) { raw |= modifier.flag | modifier.deviceFlag }
+        }
+        return CGEventFlags(rawValue: raw)
+    }
+
+    private static func postKeyEvent(usage: Int, code: UInt16, down: Bool) {
+        let wasHeld = heldKeys.contains(usage)
+        guard down || wasHeld else { return }
+        if down { heldKeys.insert(usage) } else { heldKeys.remove(usage) }
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let event = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: down)
+        else { return }
+        if HIDKeyboard.modifier(forUsage: usage) != nil {
+            guard down != wasHeld else { return }  // a repeated modifier down changes nothing
+            event.type = .flagsChanged
+            event.flags = heldModifierFlags
+        } else {
+            event.flags = CGEventFlags(rawValue: heldModifierFlags.rawValue | HIDKeyboard.keyFlags(forUsage: usage))
+            if down && wasHeld { event.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+        }
+        event.post(tap: .cghidEventTap)
     }
 
     /// Scroll the view under `point` by a delta in points, as a trackpad does.
@@ -339,6 +426,39 @@ public enum InputReplay {
             // Explicitly unmodified, so a chord typed just before cannot leak into it.
             event?.flags = []
             event?.post(tap: .cghidEventTap)
+        }
+    }
+}
+private extension PointerButton {
+    var cgButton: CGMouseButton {
+        switch self {
+        case .left: return .left
+        case .right: return .right
+        case .middle: return .center
+        }
+    }
+
+    var downType: CGEventType {
+        switch self {
+        case .left: return .leftMouseDown
+        case .right: return .rightMouseDown
+        case .middle: return .otherMouseDown
+        }
+    }
+
+    var upType: CGEventType {
+        switch self {
+        case .left: return .leftMouseUp
+        case .right: return .rightMouseUp
+        case .middle: return .otherMouseUp
+        }
+    }
+
+    var draggedType: CGEventType {
+        switch self {
+        case .left: return .leftMouseDragged
+        case .right: return .rightMouseDragged
+        case .middle: return .otherMouseDragged
         }
     }
 }

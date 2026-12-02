@@ -281,6 +281,10 @@ public struct MediaKeyCommand: Codable, Equatable, Sendable {
     /// sent to hosts whose `PeerCapabilities.supportsPointer` is true.
     public var pointer: PointerEvent?
 
+    /// One physical key going down or up, from a desktop viewer. Only sent to hosts whose
+    /// `PeerCapabilities.supportsDesktopInput` is true. Since 1.8.0.
+    public var keyEvent: KeyEvent?
+
     public init(
         key: Key,
         controlID: String? = nil,
@@ -289,7 +293,8 @@ public struct MediaKeyCommand: Codable, Equatable, Sendable {
         keystrokeModifiers: UInt32? = nil,
         specialKey: SpecialKey? = nil,
         click: Click? = nil,
-        pointer: PointerEvent? = nil
+        pointer: PointerEvent? = nil,
+        keyEvent: KeyEvent? = nil
     ) {
         self.key = key
         self.controlID = controlID
@@ -299,7 +304,41 @@ public struct MediaKeyCommand: Codable, Equatable, Sendable {
         self.specialKey = specialKey?.rawValue
         self.click = click
         self.pointer = pointer
+        self.keyEvent = keyEvent
     }
+}
+
+/// One physical key going down or up (`MediaKeyCommand.keyEvent`, since 1.8.0).
+///
+/// `usage` is the USB HID usage on the Keyboard/Keypad page (0x07): 0x04 is A, 0x28 is
+/// Return, 0xE0 to 0xE7 are left Control, left Shift, left Alt, left GUI, right Control,
+/// right Shift, right Alt and right GUI. The key is named by its position, not by the
+/// character it types, so the host's own keyboard layout decides the character. The host
+/// tracks which keys are held and posts modifiers as real modifier keys, so chords, repeats
+/// and holds work like a local keyboard. A repeated `down` for a held key is an autorepeat.
+/// The host releases every held key when the session ends.
+///
+/// `PhorosInput.HIDKeyboard` maps usages to and from macOS virtual key codes.
+public struct KeyEvent: Codable, Equatable, Sendable {
+    public var usage: Int
+    public var down: Bool
+
+    public init(usage: Int, down: Bool) {
+        self.usage = usage
+        self.down = down
+    }
+
+    /// The HID Keyboard/Keypad usages of the eight modifier keys, 0xE0 to 0xE7.
+    public static let modifierUsages: ClosedRange<Int> = 0xE0...0xE7
+
+    public var isModifier: Bool { Self.modifierUsages.contains(usage) }
+}
+
+/// The mouse buttons the wire names, in `Click.button` and `PointerEvent.button`. Kept as
+/// strings on the wire; this is the typed view. `middle` goes only to hosts with
+/// `supportsDesktopInput` (since 1.8.0).
+public enum PointerButton: String, CaseIterable, Sendable {
+    case left, right, middle
 }
 
 /// Where the person tapped, normalised to the frame the client is showing
@@ -309,7 +348,7 @@ public struct Click: Codable, Equatable, Sendable {
     public var x: Double
     public var y: Double
 
-    /// `"left"` or `"right"`.
+    /// `"left"` or `"right"`, or `"middle"` for a host with `supportsDesktopInput`.
     public var button: String
 
     /// 2 for the second click of a double-click, 3 for a triple-click. The
@@ -329,16 +368,20 @@ public struct Click: Codable, Equatable, Sendable {
 /// like `Click`. A drag is `down`, any number of `move`, then `up`, all with
 /// the same button. `scroll` carries a delta in points at `x`, `y`: positive
 /// `dy` moves the content down, as dragging it down with a finger does.
+/// `hover` (since 1.8.0, `supportsDesktopInput` hosts only) is the cursor moving with no
+/// button held.
 public struct PointerEvent: Codable, Equatable, Sendable {
     public enum Phase: String, Codable, Sendable {
         case down, move, up, scroll
+        /// The cursor moved with no button held. Since 1.8.0.
+        case hover
     }
 
     /// Kept as a string on the wire so a peer can ignore phases it does not know.
     public var phase: String
     public var x: Double
     public var y: Double
-    /// `"left"` or `"right"`.
+    /// `"left"` or `"right"`, or `"middle"` for a host with `supportsDesktopInput`.
     public var button: String?
     public var dx: Double?
     public var dy: Double?
@@ -353,6 +396,9 @@ public struct PointerEvent: Codable, Equatable, Sendable {
     }
 
     public var knownPhase: Phase? { Phase(rawValue: phase) }
+
+    /// The button as a `PointerButton`, nil when absent or unknown.
+    public var knownButton: PointerButton? { button.flatMap(PointerButton.init(rawValue:)) }
 }
 
 /// One side of a second media transport. `kind` names the transport

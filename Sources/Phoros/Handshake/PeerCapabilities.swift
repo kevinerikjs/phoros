@@ -63,6 +63,12 @@ public struct PeerCapabilities: Equatable, Sendable {
     /// The host's Beam Anywhere ID, nil when the host does not support Beam Anywhere.
     public var anywhereHost: String?
 
+    /// The host acts on `MediaKeyCommand.keyEvent`, pointer phase `hover` and button `middle`.
+    public var supportsDesktopInput: Bool
+
+    /// The client's kind (`"beacon-mac"`, `"beacon-windows"`), nil for Beam.
+    public var clientKind: String?
+
     /// The highest video frame rate the peer asked for, or `nil` for the
     /// preset's own rate. See `PairingMessage.maximumFrameRate`.
     public var maximumFrameRate: Double?
@@ -88,6 +94,8 @@ public struct PeerCapabilities: Equatable, Sendable {
         supportsEncryption = message.supportsEncryption ?? false
         hostPlatform = message.hostPlatform
         anywhereHost = message.anywhereHost.flatMap { $0.isEmpty ? nil : $0 }
+        supportsDesktopInput = message.supportsDesktopInput ?? false
+        clientKind = message.clientKind.flatMap { $0.isEmpty ? nil : $0 }
         maximumFrameRate = message.maximumFrameRate.flatMap { $0 > 0 ? $0 : nil }
     }
 

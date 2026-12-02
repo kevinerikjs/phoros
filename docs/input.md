@@ -99,7 +99,11 @@ The wire side is `ControlMessage.mediaKey(MediaKeyCommand)`. One message carries
 - `text` from a prompt
 - one `keystroke` from a live keyboard, with a `keystrokeModifiers` mask
 - one named `specialKey` from a desktop accessory row, with the same modifier mask
-- a `click` normalised to the frame [wire-format.md](wire-format.md) lists the fields.
+- a `click` normalised to the frame
+- a `pointer` step: press, drag, release, scroll, or a `hover` from a desktop viewer
+- one physical `keyEvent` from a desktop viewer (since 1.8.0)
+
+[wire-format.md](wire-format.md) lists the fields.
 
 `KeyModifiers` is the mask. Its values are Carbon's: `command` 0x0100, `shift` 0x0200, `option` 0x0800, `control` 0x1000. The first host posted keystrokes with Carbon and the mask went out as it was. A client on any platform builds it from `ControlButton.modifier` names with `KeyModifiers(wireName:)`.
 
@@ -141,6 +145,40 @@ What the functions lock in:
 Typing and clicking run on a background queue. Media keys and single presses post inline.
 
 A host that renders its own button layout (`HostCapabilities.controls`) decides what each `controlID` means. That mapping is app policy and stays in the app. `InputReplay` is the layer under it.
+
+### A desktop viewer (since 1.8.0)
+
+A Beacon can be the viewer: a window on one computer that shows and controls another. Its keyboard and mouse are a real desktop's, so it sends physical keys and every pointer motion instead of characters and taps. A host that can replay them sets `supportsDesktopInput` (`HostCapabilities.supportsDesktopInput`). A viewer sends `keyEvent`, `hover` and `middle` only to such a host, and says what it is with `clientKind` (`ClientCapabilities.clientKind`), which the host uses only for its device list.
+
+Keys go as HID usages on the Keyboard/Keypad page. `HIDKeyboard` maps them to and from macOS virtual key codes, so a Mac viewer sends `HIDKeyboard.usage(forMacKeyCode: event.keyCode)` and a Mac host posts `HIDKeyboard.macKeyCode(forUsage:)`. The host's keyboard layout picks the character. Command and the Windows key share usages 0xE3 and 0xE7, Option and Alt share 0xE2 and 0xE6.
+
+On a macOS host:
+
+```swift
+if let event = command.keyEvent {
+    InputReplay.keyEvent(usage: event.usage, down: event.down)
+} else if command.controlID == nil, let pointer = command.pointer, let point = screenPoint(for: pointer) {
+    let button = pointer.knownButton ?? .left
+    switch pointer.knownPhase {
+    case .down?: InputReplay.pointerDown(at: point, button: button, count: command.click?.count ?? 1)
+    case .move?, .hover?: InputReplay.pointerMove(to: point)
+    case .up?: InputReplay.pointerUp(at: point)
+    case .scroll?: InputReplay.scroll(at: point, dx: pointer.dx ?? 0, dy: pointer.dy ?? 0)
+    case nil: break
+    }
+}
+
+// When the session ends:
+InputReplay.releaseAllKeys()
+InputReplay.releasePointer()
+```
+
+What `keyEvent` locks in:
+
+- A modifier goes down and up as the flags-changed event a real modifier key produces, carrying every held modifier with left and right told apart. Other keys carry the held modifiers as flags, plus the numeric-pad and Fn flags macOS sets for arrows, the keypad and function keys.
+- A repeated `down` for a held key is posted as an autorepeat. An `up` for a key that is not held is dropped, so a lost `down` cannot release something the person is holding on the host.
+- `releaseAllKeys` releases everything a viewer left held, modifiers last.
+- `pointerDown(at:button:count:)` presses at once, with the viewer's click count. A viewer has already moved the cursor there with `hover`.
 
 ### Where a tap lands
 

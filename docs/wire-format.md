@@ -226,6 +226,8 @@ JSON object. `type` is required. Every other key is optional and omitted when no
 | `supportsEncryption` | bool | pair_success, auth_success | host accepts `secure_hello`. A client that has seen it should remember it for that host and refuse plaintext from then on. Added in package 1.7.0 |
 | `hostPlatform` | string | pair_success, auth_success | the host's operating system: `windows` from Beacon for Windows. Absent means macOS. For labels only (Ctrl, Alt, Win instead of ⌘, ⌥, ⌃); the wire is the same. Added in package 1.8.0 |
 | `anywhereHost` | string | pair_success, auth_success | the host's Beam Anywhere ID (32 lowercase hex characters). A client with Beam Anywhere stores it per host and connects through the Anywhere server with it. Absent means the host does not support Beam Anywhere. Added in package 1.8.0 |
+| `supportsDesktopInput` | bool | pair_success, auth_success | host acts on `media_key.keyEvent`, `pointer.phase == "hover"` and `pointer.button == "middle"`: a full desktop keyboard and mouse. A viewer sends those only to a host that set it. Added in package 1.8.0 |
+| `clientKind` | string | hello, auth_request | `beacon-mac` or `beacon-windows` when the client is a Beacon viewer. Absent means Beam. For labels and icons in the host's device list only. Added in package 1.8.0 |
 
 Codec lists are strings, not enums. An unknown future codec then cannot fail decoding of the message that carries the credentials. Receivers ignore unknown names.
 
@@ -309,7 +311,7 @@ A paired device that has Beam Anywhere sends it after signing in to a host that 
 ### media_key
 
 ```json
-{"key": "play_pause", "controlID": "…", "text": "…", "keystroke": "a", "keystrokeModifiers": 256, "specialKey": "leftArrow", "click": {"x": 0.5, "y": 0.5, "button": "left", "count": 2}, "pointer": {"phase": "move", "x": 0.5, "y": 0.5, "button": "left"}}
+{"key": "play_pause", "controlID": "…", "text": "…", "keystroke": "a", "keystrokeModifiers": 256, "specialKey": "leftArrow", "click": {"x": 0.5, "y": 0.5, "button": "left", "count": 2}, "pointer": {"phase": "move", "x": 0.5, "y": 0.5, "button": "left"}, "keyEvent": {"usage": 4, "down": true}}
 ```
 
 `key` is required. Values: `play_pause`, `next`, `previous`, `seek_backward`, `seek_forward`. The other fields are optional and extend the message into a general input path:
@@ -320,5 +322,7 @@ A paired device that has Beam Anywhere sends it after signing in to a host that 
 - `specialKey` is a named desktop key: `escape`, `tab`, `leftArrow`, `upArrow`, `downArrow`, `rightArrow`, `home`, `end`, `pageUp`, `pageDown`, `forwardDelete`, or `f1` through `f12`. It is an optional string so older peers ignore it and newer peers can ignore values they do not recognize. When present, hosts post the real key with `keystrokeModifiers` and do not insert text into the client's input responder.
 - `click` is a tap at a normalised point on the frame the client shows. `count` is 2 or 3 for the second or third click of a series, so the host can post a double- or triple-click. Absent means 1.
 - `pointer` is one step of a press, drag or scroll, at a normalised point. `phase` is `down`, `move`, `up` or `scroll`. A drag is `down`, then `move` any number of times, then `up`. `scroll` carries `dx` and `dy` in points: a positive `dy` moves the content down. `phase` is a string, so a host ignores a phase it does not know. A client sends `pointer` and `count` only to a host that set `supportsPointer`, because an older host would click at every drag step.
+- `pointer.phase` `hover` (since 1.8.0) is the cursor moving with no button held, at a normalised point like `move`. `pointer.button` `middle` (since 1.8.0) is the middle button for `down` and `up`. A client sends both only to a host that set `supportsDesktopInput`. A desktop viewer puts `click` with `count` 2 or 3 next to the `pointer` of a `down` that is the second or third press of a multi-click, so the host's click state matches; a host with `supportsDesktopInput` acts on the `pointer` and reads only `count` from that `click`.
+- `keyEvent` (since 1.8.0) is one physical key going down or up: `{"usage": Int, "down": Bool}`. `usage` is the USB HID usage on the Keyboard/Keypad page (0x07): 0x04 is A, 0x28 is Return, 0xE0 to 0xE7 are left Control, left Shift, left Alt, left GUI, right Control, right Shift, right Alt, right GUI. The host tracks held keys itself and posts real key events, modifiers included, so chords, repeats and holds work like a local keyboard. A `down` for a key already held is an autorepeat. The host releases every held key when the session ends. Keys map by position: GUI is Command on a Mac and the Windows key on Windows, Alt is Option. A client sends `keyEvent` only to a host that set `supportsDesktopInput`.
 
 A receiver rejects a whole message when its `type` is unknown, or its payload is missing or has the wrong shape. Receivers ignore rejected messages and keep the session.

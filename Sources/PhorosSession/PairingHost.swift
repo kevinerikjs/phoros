@@ -20,6 +20,9 @@ public struct HostCapabilities: Equatable, Sendable {
     public var maximumVideoDimension: Int?
     /// The host accepts `secure_hello`. See `PairingMessage.supportsEncryption`.
     public var supportsEncryption: Bool
+    /// The host acts on `MediaKeyCommand.keyEvent`, pointer phase `hover` and button
+    /// `middle`. See `PairingMessage.supportsDesktopInput`.
+    public var supportsDesktopInput: Bool
 
     public init(
         deviceName: String? = nil,
@@ -33,7 +36,8 @@ public struct HostCapabilities: Equatable, Sendable {
         supportsClockSync: Bool = false,
         supportsPointer: Bool = false,
         maximumVideoDimension: Int? = nil,
-        supportsEncryption: Bool = false
+        supportsEncryption: Bool = false,
+        supportsDesktopInput: Bool = false
     ) {
         self.deviceName = deviceName
         self.remoteHosts = remoteHosts
@@ -47,6 +51,7 @@ public struct HostCapabilities: Equatable, Sendable {
         self.supportsClockSync = supportsClockSync
         self.maximumVideoDimension = maximumVideoDimension
         self.supportsEncryption = supportsEncryption
+        self.supportsDesktopInput = supportsDesktopInput
     }
 
     fileprivate func message(_ type: PairingMessageType) -> PairingMessage {
@@ -63,7 +68,8 @@ public struct HostCapabilities: Equatable, Sendable {
             supportsClockSync: supportsClockSync ? true : nil,
             supportsPointer: supportsPointer ? true : nil,
             maximumVideoDimension: maximumVideoDimension,
-            supportsEncryption: supportsEncryption ? true : nil
+            supportsEncryption: supportsEncryption ? true : nil,
+            supportsDesktopInput: supportsDesktopInput ? true : nil
         )
     }
 }

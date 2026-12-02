@@ -151,7 +151,7 @@ final class ControlTests: XCTestCase {
         guard case .mediaKey(let old) = single else { return XCTFail("not a media key") }
         XCTAssertNil(old.click?.count)
         // A phase this build does not know decodes, and is recognisably unknown.
-        let future = try decode(#"{"type":"media_key","payload":{"key":"play_pause","pointer":{"phase":"hover","x":0,"y":0}}}"#)
+        let future = try decode(#"{"type":"media_key","payload":{"key":"play_pause","pointer":{"phase":"pinch","x":0,"y":0}}}"#)
         guard case .mediaKey(let later) = future else { return XCTFail("not a media key") }
         XCTAssertNil(later.pointer?.knownPhase)
     }

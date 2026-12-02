@@ -150,6 +150,12 @@ public struct PairingMessage: Codable, Equatable, Sendable {
     /// means the host does not support Beam Anywhere. Added in package 1.8.0.
     public var anywhereHost: String?
 
+    /// `true` from hosts that act on `MediaKeyCommand.keyEvent` (one physical key down or
+    /// up), `PointerEvent` phase `hover` and button `middle`: a full desktop keyboard and
+    /// mouse. A viewer sends those only to a host that set it. Sent on `.pairSuccess` and
+    /// `.authSuccess`. Added in package 1.8.0.
+    public var supportsDesktopInput: Bool?
+
     /// Buttons the host would like the client to show, in order. Absent means
     /// the client shows its built-in media keys.
     public var controls: [ControlButton]?
@@ -191,6 +197,11 @@ public struct PairingMessage: Codable, Equatable, Sendable {
     /// this field existed. Sent on `.authRequest`.
     public var maximumFrameRate: Double?
 
+    /// What kind of client this is: `"beacon-mac"` or `"beacon-windows"` when a Beacon is
+    /// the viewer, absent from Beam. For labels and icons in the host's device list only;
+    /// nothing else changes. Sent on `.hello` and `.authRequest`. Added in package 1.8.0.
+    public var clientKind: String?
+
     public init(
         type: PairingMessageType,
         deviceName: String? = nil,
@@ -217,7 +228,9 @@ public struct PairingMessage: Codable, Equatable, Sendable {
         maximumVideoDimension: Int? = nil,
         supportsEncryption: Bool? = nil,
         hostPlatform: String? = nil,
-        anywhereHost: String? = nil
+        anywhereHost: String? = nil,
+        supportsDesktopInput: Bool? = nil,
+        clientKind: String? = nil
     ) {
         self.type = type
         self.deviceName = deviceName
@@ -245,6 +258,8 @@ public struct PairingMessage: Codable, Equatable, Sendable {
         self.supportsEncryption = supportsEncryption
         self.hostPlatform = hostPlatform
         self.anywhereHost = anywhereHost
+        self.supportsDesktopInput = supportsDesktopInput
+        self.clientKind = clientKind
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -262,6 +277,8 @@ public struct PairingMessage: Codable, Equatable, Sendable {
         case supportsEncryption
         case hostPlatform
         case anywhereHost
+        case supportsDesktopInput
+        case clientKind
     }
 }
 

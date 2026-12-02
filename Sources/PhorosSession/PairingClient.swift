@@ -16,6 +16,9 @@ public struct ClientCapabilities: Equatable, Sendable {
     /// refresh rate. `nil` asks for the preset's own rate. See
     /// `PairingMessage.maximumFrameRate`.
     public var maximumFrameRate: Double?
+    /// `"beacon-mac"` or `"beacon-windows"` when a Beacon is the viewer; nil for Beam.
+    /// Sent on `hello` and `authRequest`. See `PairingMessage.clientKind`.
+    public var clientKind: String?
 
     public init(
         deviceName: String,
@@ -24,7 +27,8 @@ public struct ClientCapabilities: Equatable, Sendable {
         videoCodecs: [VideoCodecID] = [.hevc, .h264],
         preferredAudioSampleRate: Double? = nil,
         wantsAudio: Bool = true,
-        maximumFrameRate: Double? = nil
+        maximumFrameRate: Double? = nil,
+        clientKind: String? = nil
     ) {
         self.deviceName = deviceName
         self.deviceID = deviceID
@@ -33,6 +37,7 @@ public struct ClientCapabilities: Equatable, Sendable {
         self.preferredAudioSampleRate = preferredAudioSampleRate
         self.wantsAudio = wantsAudio
         self.maximumFrameRate = maximumFrameRate
+        self.clientKind = clientKind
     }
 
     /// The `hello` that starts pairing.
@@ -42,7 +47,8 @@ public struct ClientCapabilities: Equatable, Sendable {
             deviceName: deviceName,
             deviceID: deviceID,
             supportedAudioCodecs: audioCodecs.map(\.wireName),
-            supportedVideoCodecs: videoCodecs.map(\.wireName)
+            supportedVideoCodecs: videoCodecs.map(\.wireName),
+            clientKind: clientKind
         )
     }
 
@@ -62,7 +68,8 @@ public struct ClientCapabilities: Equatable, Sendable {
             supportedAudioCodecs: audioCodecs.map(\.wireName),
             supportedVideoCodecs: videoCodecs.map(\.wireName),
             wantsAudio: wantsAudio,
-            maximumFrameRate: maximumFrameRate
+            maximumFrameRate: maximumFrameRate,
+            clientKind: clientKind
         )
     }
 }
