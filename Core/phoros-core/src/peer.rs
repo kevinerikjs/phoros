@@ -58,6 +58,10 @@ pub struct PhorosIceStats {
     pub relayed_bytes_sent: u64,
     /// Bytes this peer sent directly to the other side's relay candidate (their TURN carries them).
     pub remote_relay_bytes_sent: u64,
+    /// Bytes this peer sent on the selected pair while either end of it is a relay candidate:
+    /// what TURN carried, and what Cloudflare bills, for this peer's direction. Wire bytes
+    /// (with TURN framing) when the relay is ours. The number to report as usage.
+    pub relayed_bytes: u64,
 }
 
 pub const PHOROS_CODEC_H264: u32 = 0;
@@ -103,6 +107,8 @@ struct Inner {
     /// (from, to) of the last DTLS/SRTP datagram: the pair ICE nominated.
     selected: Option<(SocketAddr, SocketAddr)>,
     remote_relay_bytes_sent: u64,
+    /// Bytes sent on the selected pair while either end of it is a relay candidate.
+    relayed_bytes: u64,
     /// `runOwnSocket` was called; ICE servers can no longer change.
     running: bool,
     /// PHOROS_ICE_TRACE: print each check and each change of the pair in use to stderr.
@@ -320,7 +326,7 @@ pub unsafe extern "C" fn phoros_peer_create(
             base_instant: Instant::now(), base_us: None, channels: Vec::new(),
             outbox: Vec::with_capacity(2048), outbox_to: None, connected: false, next_timeout: None, bwe_reported: false,
             outbox_from: None, ice_servers: Vec::new(), gatherer: None, remote_candidates: Vec::new(), selected: None,
-            remote_relay_bytes_sent: 0, running: false, ice_trace: false,
+            remote_relay_bytes_sent: 0, relayed_bytes: 0, running: false, ice_trace: false,
         })),
         socket_thread: Mutex::new(None),
         stop: Arc::new(AtomicBool::new(false)),
@@ -739,27 +745,36 @@ impl Inner {
         let mut routed = Vec::with_capacity(out.len());
         for (bytes, to) in out {
             let is_stun = bytes.first().is_some_and(|b| *b < 4);
-            if from.is_some() && from == relay {
-                if let Some(w) = g.wrap(to, &bytes, now) { routed.push(w); }
+            let to_remote_relay = self.remote_candidates.iter().any(|(k, a)| *k == Kind::Relay && *a == to);
+            let via_own_relay = from.is_some() && from == relay;
+            let wire = if via_own_relay {
+                let Some(w) = g.wrap(to, &bytes, now) else { continue };
+                let n = w.0.len();
+                routed.push(w);
+                n
             } else if g.relay_only() {
                 continue;
             } else {
-                if !is_stun && self.remote_candidates.iter().any(|(k, a)| *k == Kind::Relay && *a == to) {
-                    self.remote_relay_bytes_sent += bytes.len() as u64;
-                }
-                routed.push((bytes.clone(), to));
-            }
+                if !is_stun && to_remote_relay { self.remote_relay_bytes_sent += bytes.len() as u64; }
+                let n = bytes.len();
+                routed.push((bytes, to));
+                n
+            };
             if !is_stun { if let Some(f) = from {
                 if self.selected != Some((f, to)) && self.ice_trace { eprintln!("[{}] selected {f} -> {to}", if self.is_host { "host" } else { "client" }); }
                 self.selected = Some((f, to));
             } }
-            if is_stun && self.ice_trace { eprintln!("[{}] stun {:?} -> {to} ({} bytes{})", if self.is_host { "host" } else { "client" }, from, bytes.len(), if from.is_some() && from == relay { ", relayed" } else { "" }); }
+            // On the selected pair with a relay at either end, TURN carries (and bills) it.
+            if from.is_some() && self.selected == from.map(|f| (f, to)) && (via_own_relay || to_remote_relay) {
+                self.relayed_bytes += wire as u64;
+            }
+            if is_stun && self.ice_trace { eprintln!("[{}] stun {:?} -> {to} ({wire} bytes{})", if self.is_host { "host" } else { "client" }, from, if via_own_relay { ", relayed" } else { "" }); }
         }
         routed
     }
 
     fn ice_stats(&self) -> PhorosIceStats {
-        let mut stats = PhorosIceStats { remote_relay_bytes_sent: self.remote_relay_bytes_sent, ..Default::default() };
+        let mut stats = PhorosIceStats { remote_relay_bytes_sent: self.remote_relay_bytes_sent, relayed_bytes: self.relayed_bytes, ..Default::default() };
         let Some(g) = self.gatherer.as_ref() else {
             // no ICE servers: host to host, as before BEAM-154
             if self.connected { stats.local_type = PHOROS_CANDIDATE_HOST; stats.remote_type = PHOROS_CANDIDATE_HOST; }
@@ -843,15 +858,16 @@ pub unsafe extern "C" fn phoros_peer_local_candidates(peer: *mut PhorosPeer, out
 }
 
 /// Adds the other side's candidates, one `"<typ> <ip:port>"` per line (`host`, `srflx`,
-/// `relay`; other lines are skipped). Call after `set_remote`. Returns how many were added.
+/// `relay`; other lines are skipped). Call after `set_remote`. `added` (may be null) gets
+/// how many were new.
 #[no_mangle]
-pub unsafe extern "C" fn phoros_peer_add_remote_candidates(peer: *mut PhorosPeer, list: *const c_char, now_us: i64) -> i32 {
+pub unsafe extern "C" fn phoros_peer_add_remote_candidates(peer: *mut PhorosPeer, list: *const c_char, now_us: i64, added: *mut u32) -> i32 {
     if peer.is_null() { return PHOROS_ERR_NULL; }
     let Some(list) = cstr(list) else { return PHOROS_ERR_NULL };
     let peer = &*peer;
     let result = guard(|| {
         let mut inner = peer.inner.lock().map_err(|_| PHOROS_ERR_POISONED)?;
-        let mut added = 0;
+        let mut count = 0u32;
         for line in list.lines() {
             let Some((kind, addr)) = turn::parse_candidate(line) else { continue };
             let c = match kind {
@@ -864,16 +880,17 @@ pub unsafe extern "C" fn phoros_peer_add_remote_candidates(peer: *mut PhorosPeer
             inner.rtc.add_remote_candidate(c);
             inner.remote_candidates.push((kind, addr));
             if let Some(g) = inner.gatherer.as_mut() { g.add_remote_ip(addr.ip(), Instant::now()); }
-            added += 1;
+            count += 1;
         }
         let at = inner.instant(now_us);
         inner.rtc.handle_input(Input::Timeout(at)).map_err(|_| PHOROS_ERR_PANIC)?;
-        Ok(added)
+        if !added.is_null() { *added = count; }
+        Ok(())
     });
     if let Ok(p) = peer.poke.lock() {
         if let Some((sock, to)) = p.as_ref() { let _ = sock.send_to(&[0u8], to); }
     }
-    match result { Ok(n) => n, Err(e) => e }
+    match result { Ok(()) => PHOROS_OK, Err(e) => e }
 }
 
 /// The selected pair's candidate types and the bytes that went through TURN.

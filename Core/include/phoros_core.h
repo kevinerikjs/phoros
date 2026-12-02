@@ -69,6 +69,7 @@ typedef struct PhorosIceStats {
     uint32_t remote_type;              /* ... and of its remote candidate */
     uint64_t relayed_bytes_sent;       /* wire bytes sent through this peer's own TURN allocation */
     uint64_t remote_relay_bytes_sent;  /* bytes sent straight to the other side's relay candidate */
+    uint64_t relayed_bytes;            /* bytes sent on the selected pair while either end is a relay: the usage number */
 } PhorosIceStats;
 /* WebRTC JSON: [{"urls": [...], "username"?: "...", "credential"?: "..."}], before run_own_socket. */
 int32_t phoros_peer_set_ice_servers(PhorosPeer *peer, const char *json);
@@ -76,8 +77,8 @@ int32_t phoros_peer_set_ice_servers(PhorosPeer *peer, const char *json);
 int32_t phoros_peer_wait_gathered(PhorosPeer *peer, uint32_t timeout_ms);
 /* "<typ> <ip:port>" per line, NUL terminated; returns the length or an error. */
 int32_t phoros_peer_local_candidates(PhorosPeer *peer, char *out, size_t capacity);
-/* The other side's "<typ> <ip:port>" lines, after set_remote; returns how many were added. */
-int32_t phoros_peer_add_remote_candidates(PhorosPeer *peer, const char *list, int64_t now_us);
+/* The other side's "<typ> <ip:port>" lines, after set_remote. `added` (nullable) gets how many were new. */
+int32_t phoros_peer_add_remote_candidates(PhorosPeer *peer, const char *list, int64_t now_us, uint32_t *added);
 int32_t phoros_peer_ice_stats(PhorosPeer *peer, PhorosIceStats *out);
 
 #ifdef __cplusplus

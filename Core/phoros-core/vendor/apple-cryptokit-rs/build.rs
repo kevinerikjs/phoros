@@ -75,16 +75,15 @@ fn build_mac_cryptokit() {
 
     let swift_scratch_path = format!("{out_dir}/swift_build");
     println!("cargo:warning=Building swift for profile {profile}, arch {arch}, arch_rs {arch_rs}");
+    // phoros patch (BEAM-154): Xcode 27's `swift build` defaults to the Swift Build engine,
+    // which prelinks the library into one object with its @_cdecl entry points made local,
+    // so a release (LTO) link of the XCFramework fails. Ask for the native engine, which
+    // produces the library every earlier toolchain did, when the toolchain has the choice.
+    let mut args: Vec<&str> = vec!["build", "-c", &profile, "--triple", &target, "--scratch-path", &swift_scratch_path];
+    let help = Command::new("swift").args(&["build", "--help"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    if help.contains("swiftbuild") { args.extend(["--build-system", "native"]); }
     if !Command::new("swift")
-        .args(&[
-            "build",
-            "-c",
-            &profile, // "--arch", &arch,
-            "--triple",
-            &target,
-            "--scratch-path",
-            &swift_scratch_path,
-        ])
+        .args(&args)
         .current_dir("swift")
         .status()
         .unwrap()
@@ -103,10 +102,6 @@ fn build_mac_cryptokit() {
         });
 
     println!("cargo:rustc-link-search=native={swift_scratch_path}/{arch}-apple-macosx/{profile}");
-    // phoros patch (BEAM-154): Xcode 27's `swift build` (the Swift Build engine) puts the
-    // product under out/Products/<Configuration> instead, as a universal library.
-    let configuration = if profile == "release" { "Release" } else { "Debug" };
-    println!("cargo:rustc-link-search=native={swift_scratch_path}/out/Products/{configuration}");
     println!("cargo:rustc-link-lib=static=cryptokit");
     println!("cargo:rerun-if-changed=swift/Sources/*.swift");
     println!(

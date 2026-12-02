@@ -137,10 +137,12 @@ fn session(base_port: u16, relay_only: bool) -> (PhorosIceStats, PhorosIceStats,
         let (hi, ci) = (info(host), info(client));
         assert_eq!(phoros_peer_set_remote(client, hi.as_ptr(), host_addr.as_ptr(), 0), 0);
         let hc = CString::new(host_cands.clone()).unwrap();
-        assert!(phoros_peer_add_remote_candidates(client, hc.as_ptr(), 0) >= 1);
+        let mut added = 0u32;
+        assert_eq!(phoros_peer_add_remote_candidates(client, hc.as_ptr(), 0, &mut added), 0);
+        assert!(added >= 1);
         assert_eq!(phoros_peer_set_remote(host, ci.as_ptr(), client_addr.as_ptr(), 0), 0);
         let cc = CString::new(client_cands.clone()).unwrap();
-        assert!(phoros_peer_add_remote_candidates(host, cc.as_ptr(), 0) >= 1);
+        assert_eq!(phoros_peer_add_remote_candidates(host, cc.as_ptr(), 0, std::ptr::null_mut()), 0);
 
         assert!(wait(Duration::from_secs(10), || host_side.connected.load(Ordering::SeqCst) && client_side.connected.load(Ordering::SeqCst)), "both connected");
         println!("connected in {:?}", t0.elapsed());
@@ -198,6 +200,7 @@ fn relay_only_session_runs_through_turn() {
     assert_eq!(client.local_type, PHOROS_CANDIDATE_RELAY);
     assert_eq!(host.remote_type, PHOROS_CANDIDATE_RELAY);
     assert!(host.relayed_bytes_sent > 100_000, "the video went through the relay: {}", host.relayed_bytes_sent);
+    assert!(host.relayed_bytes > 100_000 && host.relayed_bytes <= host.relayed_bytes_sent, "usage counts the selected pair: {host:?}");
     assert!(client.relayed_bytes_sent > 0);
 }
 
@@ -210,12 +213,16 @@ fn ice_servers_set_but_the_direct_path_wins() {
         // On a LAN address the machine's firewall may refuse an unsigned test binary's
         // inbound host traffic, so with external servers only the session itself is checked.
         println!("external servers: host path {} / client path {}", host.local_type, client.local_type);
+        let relayed = |s: &PhorosIceStats| s.local_type == PHOROS_CANDIDATE_RELAY || s.remote_type == PHOROS_CANDIDATE_RELAY;
+        if relayed(&host) { assert!(host.relayed_bytes > 100_000, "host usage counted: {host:?}"); }
         return;
     }
     assert_eq!(host.local_type, PHOROS_CANDIDATE_HOST, "{host:?}");
     assert_eq!(client.local_type, PHOROS_CANDIDATE_HOST, "{client:?}");
     // only the connectivity checks on the relay pairs went through TURN, never the media
     assert!(host.relayed_bytes_sent < 20_000, "no media relayed on a direct path: {}", host.relayed_bytes_sent);
+    assert_eq!(host.relayed_bytes, 0, "nothing counted as usage on a direct pair");
+    assert_eq!(client.relayed_bytes, 0);
 }
 
 #[test]

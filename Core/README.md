@@ -32,7 +32,7 @@ Boundary tests: 10,000 create/destroy cycles leave no handle alive, teardown fir
 
 ## The peer
 
-`RealtimePeer` is a [str0m](https://github.com/algesten/str0m) session behind the same ABI: ICE (lite on the host), DTLS through `str0m-apple-crypto` (CommonCrypto and Security, so no C crypto build for iOS), SCTP, one RTP video stream each way with RTX, and three pre-negotiated data channels:
+`RealtimePeer` is a [str0m](https://github.com/algesten/str0m) session behind the same ABI: ICE (lite on the host unless ICE servers are set), DTLS through `str0m-apple-crypto` (CommonCrypto and Security, so no C crypto build for iOS), SCTP, one RTP video stream each way with RTX, and three pre-negotiated data channels:
 
 | id | label | reliability |
 |---:|---|---|
@@ -41,6 +41,8 @@ Boundary tests: 10,000 create/destroy cycles leave no handle alive, teardown fir
 | 2 | `audio` | unordered, 400 ms lifetime |
 
 The bootstrap carries one string each way (`ufrag`, `pass`, DTLS fingerprint) plus the address, and `setRemote` starts everything. Two peers connect on loopback in the tests and exchange on every channel.
+
+With ICE servers (`phoros_peer_set_ice_servers`, 1.8.0) the same socket gathers a server-reflexive and a relay candidate (`src/turn.rs`, a sans-IO STUN and TURN client over the codec in `src/stun.rs`) and carries the TURN traffic. The candidate lists go both ways with `phoros_peer_local_candidates` and `phoros_peer_add_remote_candidates`, and `phoros_peer_ice_stats` reports the path in use and the bytes relayed. [realtime.md](../docs/realtime.md#ice-servers-candidates-and-the-relay) has the details.
 
 str0m is vendored at 0.23.1 with two patches: a configurable minimum NACK interval, and a pacer that never holds a packet. Both are in `phoros-core/vendor/str0m` and both exist because this protocol runs over one Wi-Fi hop rather than the internet. Everything else there is upstream, MIT, by Martin Algesten.
 
