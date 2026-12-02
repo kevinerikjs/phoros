@@ -60,6 +60,9 @@ public struct PeerCapabilities: Equatable, Sendable {
     /// The host's operating system (`"windows"`), nil for a Mac or an older host.
     public var hostPlatform: String?
 
+    /// The host's Beam Anywhere ID, nil when the host does not support Beam Anywhere.
+    public var anywhereHost: String?
+
     /// The highest video frame rate the peer asked for, or `nil` for the
     /// preset's own rate. See `PairingMessage.maximumFrameRate`.
     public var maximumFrameRate: Double?
@@ -84,6 +87,7 @@ public struct PeerCapabilities: Equatable, Sendable {
         supportsClockSync = message.supportsClockSync ?? false
         supportsEncryption = message.supportsEncryption ?? false
         hostPlatform = message.hostPlatform
+        anywhereHost = message.anywhereHost.flatMap { $0.isEmpty ? nil : $0 }
         maximumFrameRate = message.maximumFrameRate.flatMap { $0 > 0 ? $0 : nil }
     }
 

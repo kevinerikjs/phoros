@@ -43,6 +43,12 @@ public enum ControlMessage: Equatable, Sendable {
     /// unacknowledged, a client when its side of the transport fails. Since 1.4.2.
     case transportFallback
 
+    /// Client to host. A paired device that has Beam Anywhere asks the host to stay
+    /// registered with the Anywhere server (`true`). The host persists it. `false` does not
+    /// unregister, since other devices may still use it; only the host's own setting does.
+    /// Send only to a host whose `PeerCapabilities.anywhereHost` is set. Since 1.8.0.
+    case anywhereEnable(enabled: Bool)
+
     /// Client to host. Start sending media.
     case streamRequest
 
@@ -363,12 +369,39 @@ public struct TransportOffer: Codable, Equatable, Sendable {
     /// every 13 hours, so a receiver needs one reading of the host's clock to put frames back
     /// on the full timeline that audio chunks and clock probes use. Absent from older hosts.
     public var hostMicros: Int64?
+    /// ICE candidates (1.8.0, optional), each `"<typ> <ip:port>"` with `typ` one of `host`,
+    /// `srflx` or `relay` (`RealtimePeer.localCandidates`). `address` stays the first host
+    /// candidate, for peers that predate the list. Encoded only when set. A list that does
+    /// not decode as strings is dropped rather than failing the whole offer, so a malformed
+    /// list costs the extra paths, never the session.
+    public var candidates: [String]?
 
-    public init(kind: String, address: String, info: String, hostMicros: Int64? = nil) {
+    public init(kind: String, address: String, info: String, hostMicros: Int64? = nil, candidates: [String]? = nil) {
         self.kind = kind
         self.address = address
         self.info = info
         self.hostMicros = hostMicros
+        self.candidates = candidates
+    }
+
+    private enum CodingKeys: String, CodingKey { case kind, address, info, hostMicros, candidates }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(String.self, forKey: .kind)
+        address = try c.decode(String.self, forKey: .address)
+        info = try c.decode(String.self, forKey: .info)
+        hostMicros = try c.decodeIfPresent(Int64.self, forKey: .hostMicros)
+        candidates = (try? c.decodeIfPresent([String].self, forKey: .candidates)) ?? nil
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(address, forKey: .address)
+        try c.encode(info, forKey: .info)
+        try c.encodeIfPresent(hostMicros, forKey: .hostMicros)
+        try c.encodeIfPresent(candidates, forKey: .candidates)
     }
 }
 
@@ -434,6 +467,7 @@ extension ControlMessage {
         case transportOffer = "transport_offer"
         case transportAnswer = "transport_answer"
         case transportFallback = "transport_fallback"
+        case anywhereEnable = "anywhere_enable"
     }
 
     public var kind: Kind {
@@ -461,6 +495,7 @@ extension ControlMessage {
         case .transportOffer: return .transportOffer
         case .transportAnswer: return .transportAnswer
         case .transportFallback: return .transportFallback
+        case .anywhereEnable: return .anywhereEnable
         }
     }
 }
@@ -514,6 +549,7 @@ extension ControlMessage: Codable {
         case .transportOffer: self = .transportOffer(try payload(TransportOffer.self))
         case .transportAnswer: self = .transportAnswer(try payload(TransportOffer.self))
         case .transportFallback: self = .transportFallback
+        case .anywhereEnable: self = .anywhereEnable(enabled: try payload(EnabledValue.self).enabled)
         }
     }
 
@@ -532,7 +568,7 @@ extension ControlMessage: Codable {
             try container.encode(lock, forKey: .payload)
         case .audioFormatChanged(let format):
             try container.encode(format, forKey: .payload)
-        case .audioEnableRequest(let enabled):
+        case .audioEnableRequest(let enabled), .anywhereEnable(let enabled):
             try container.encode(EnabledValue(enabled: enabled), forKey: .payload)
         case .bitrateCapRequest(let bitsPerSecond):
             try container.encode(BitrateCapValue(bitsPerSecond: bitsPerSecond), forKey: .payload)

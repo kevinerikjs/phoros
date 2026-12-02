@@ -11,6 +11,48 @@ public enum PeerEvent: Equatable {
     case bandwidth(Int)
     /// The peer asked for a keyframe (RTCP PLI). Host only.
     case keyframeRequested
+    /// Candidate gathering finished, with this many local candidates. Only with ICE
+    /// servers set (`setICEServers`). Since 1.8.0.
+    case gathered(candidates: Int)
+}
+
+/// The path ICE picked and what went through TURN (Beam Anywhere, 1.8.0).
+public struct RealtimeICEStats: Equatable, Sendable {
+    /// The selected pair's local candidate type: `host`, `srflx`, `prflx` or `relay`, nil
+    /// before a pair carries media.
+    public var pathType: String?
+    /// The selected pair's remote candidate type. `relay` here means the other side's TURN
+    /// server carries the stream even though this side sends directly.
+    public var remotePathType: String?
+    /// Wire bytes this peer sent through its own TURN allocation so far.
+    public var relayedBytesSent: UInt64
+    /// Bytes this peer sent straight to the other side's relay candidate so far.
+    public var remoteRelayBytesSent: UInt64
+    /// Bytes this peer sent on the selected pair while either end of it is a relay
+    /// candidate: what a TURN server carried (and Cloudflare bills) in this peer's
+    /// direction. The number to report as Beam Anywhere usage.
+    public var relayedBytes: UInt64
+
+    public init(pathType: String? = nil, remotePathType: String? = nil, relayedBytesSent: UInt64 = 0, remoteRelayBytesSent: UInt64 = 0, relayedBytes: UInt64 = 0) {
+        self.pathType = pathType
+        self.remotePathType = remotePathType
+        self.relayedBytesSent = relayedBytesSent
+        self.remoteRelayBytesSent = remoteRelayBytesSent
+        self.relayedBytes = relayedBytes
+    }
+
+    /// True when either side's TURN server carries the stream.
+    public var isRelayed: Bool { pathType == "relay" || remotePathType == "relay" }
+
+    static func typeName(_ code: UInt32) -> String? {
+        switch code {
+        case 1: return "host"
+        case 2: return "srflx"
+        case 3: return "prflx"
+        case 4: return "relay"
+        default: return nil
+        }
+    }
 }
 
 /// A video frame received over RTP.
@@ -61,6 +103,7 @@ public final class RealtimePeer {
             case UInt32(PHOROS_PEER_EVENT_DISCONNECTED): box.onEvent?(.disconnected)
             case UInt32(PHOROS_PEER_EVENT_BANDWIDTH): box.onEvent?(.bandwidth(Int(value)))
             case UInt32(PHOROS_PEER_EVENT_KEYFRAME_REQUEST): box.onEvent?(.keyframeRequested)
+            case UInt32(PHOROS_PEER_EVENT_GATHERED): box.onEvent?(.gathered(candidates: Int(value)))
             default: break
             }
         }, { user, channel, bytes, len in
@@ -189,6 +232,93 @@ public final class RealtimePeer {
         guard let handle else { return Int32(PHOROS_ERR_DESTROYED) }
         return phoros_peer_run_own_socket(handle)
     }
+
+    // MARK: ICE servers (Beam Anywhere, 1.8.0)
+
+    /// Sets STUN and TURN servers for `runOwnSocket`, as the WebRTC JSON the Anywhere server
+    /// returns: `[{"urls": [...], "username": ..., "credential": ...}]` (a top-level
+    /// `{"iceServers": [...]}` also works). Call before `runOwnSocket`. Only `stun:` and UDP
+    /// `turn:` URLs are used. Without this call, or with nothing usable in the list, the peer
+    /// behaves exactly as before: one host candidate. `PHOROS_ERR_INVALID` for JSON that does
+    /// not parse or a call after `runOwnSocket`.
+    @discardableResult
+    public func setICEServers(json: String) -> Int32 {
+        lock.lock(); defer { lock.unlock() }
+        guard let handle else { return Int32(PHOROS_ERR_DESTROYED) }
+        return phoros_peer_set_ice_servers(handle, json)
+    }
+
+    /// Same, from already-decoded JSON (`JSONSerialization` objects).
+    @discardableResult
+    public func setICEServers(_ servers: Any) -> Int32 {
+        guard JSONSerialization.isValidJSONObject(servers),
+              let data = try? JSONSerialization.data(withJSONObject: servers),
+              let json = String(data: data, encoding: .utf8) else { return Int32(PHOROS_ERR_INVALID) }
+        return setICEServers(json: json)
+    }
+
+    /// Blocks until candidate gathering has finished, at most `timeout` seconds. Gathering
+    /// itself gives up 1.5 s after `runOwnSocket`, so the default always returns `true`
+    /// once the socket runs. Without ICE servers it returns at once. Do not call it on the
+    /// main thread; `PeerEvent.gathered` is the non-blocking signal.
+    @discardableResult
+    public func waitForCandidates(timeout: TimeInterval = 2) -> Bool {
+        lock.lock()
+        guard let handle else { lock.unlock(); return false }
+        lock.unlock()
+        // The core's own condition variable; the handle lock is not held while waiting, so
+        // `destroy` from another thread is not blocked for the wait. A destroy during the
+        // wait is the caller's bug, as with every other call.
+        return phoros_peer_wait_gathered(handle, UInt32(max(0, min(timeout, 60)) * 1000)) == Int32(PHOROS_OK)
+    }
+
+    /// The local candidates, each `"<typ> <ip:port>"` (`host`, `srflx`, `relay`), for
+    /// `TransportOffer.candidates`. Read after gathering. Without ICE servers: the host
+    /// candidate only.
+    public var localCandidates: [String] {
+        lock.lock(); defer { lock.unlock() }
+        guard let handle else { return [] }
+        var buffer = [CChar](repeating: 0, count: 4096)
+        let n = phoros_peer_local_candidates(handle, &buffer, buffer.count)
+        guard n > 0 else { return [] }
+        return String(cString: buffer).split(separator: "\n").map(String.init)
+    }
+
+    /// Adds the other side's `TransportOffer.candidates`. Call after `setRemote`. Unknown
+    /// candidate types are skipped. Returns how many were new (0 on a destroyed peer).
+    @discardableResult
+    public func addRemoteCandidates(_ candidates: [String], nowMicros: Int64 = 0) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        guard let handle, !candidates.isEmpty else { return 0 }
+        var added: UInt32 = 0
+        guard phoros_peer_add_remote_candidates(handle, candidates.joined(separator: "\n"), nowMicros, &added) == Int32(PHOROS_OK) else { return 0 }
+        return Int(added)
+    }
+
+    /// The selected path and the bytes that went through TURN.
+    public var iceStats: RealtimeICEStats {
+        lock.lock(); defer { lock.unlock() }
+        guard let handle else { return RealtimeICEStats() }
+        var out = PhorosIceStats(local_type: 0, remote_type: 0, relayed_bytes_sent: 0, remote_relay_bytes_sent: 0, relayed_bytes: 0)
+        guard phoros_peer_ice_stats(handle, &out) == Int32(PHOROS_OK) else { return RealtimeICEStats() }
+        return RealtimeICEStats(
+            pathType: RealtimeICEStats.typeName(out.local_type),
+            remotePathType: RealtimeICEStats.typeName(out.remote_type),
+            relayedBytesSent: out.relayed_bytes_sent,
+            remoteRelayBytesSent: out.remote_relay_bytes_sent,
+            relayedBytes: out.relayed_bytes
+        )
+    }
+
+    /// The selected pair's local candidate type (`host`, `srflx`, `prflx`, `relay`), nil
+    /// before a pair carries media.
+    public var pathType: String? { iceStats.pathType }
+
+    /// Wire bytes sent through this peer's own TURN allocation so far.
+    public var relayedBytesSent: UInt64 { iceStats.relayedBytesSent }
+
+    /// Bytes sent on the selected pair while either end is a relay (`RealtimeICEStats.relayedBytes`).
+    public var relayedBytes: UInt64 { iceStats.relayedBytes }
 }
 
 /// Design A: Network.framework owns the UDP socket and feeds the peer. One connected

@@ -144,6 +144,12 @@ public struct PairingMessage: Codable, Equatable, Sendable {
     /// `.authSuccess`. Added in package 1.8.0.
     public var hostPlatform: String?
 
+    /// The host's Beam Anywhere ID (`hostID`, 32 lowercase hex characters), on
+    /// `.pairSuccess` and `.authSuccess`. A client with Beam Anywhere stores it per host and
+    /// connects through the Anywhere server with it when the LAN and Tailscale fail. Absent
+    /// means the host does not support Beam Anywhere. Added in package 1.8.0.
+    public var anywhereHost: String?
+
     /// Buttons the host would like the client to show, in order. Absent means
     /// the client shows its built-in media keys.
     public var controls: [ControlButton]?
@@ -210,7 +216,8 @@ public struct PairingMessage: Codable, Equatable, Sendable {
         supportsPointer: Bool? = nil,
         maximumVideoDimension: Int? = nil,
         supportsEncryption: Bool? = nil,
-        hostPlatform: String? = nil
+        hostPlatform: String? = nil,
+        anywhereHost: String? = nil
     ) {
         self.type = type
         self.deviceName = deviceName
@@ -237,6 +244,7 @@ public struct PairingMessage: Codable, Equatable, Sendable {
         self.maximumVideoDimension = maximumVideoDimension
         self.supportsEncryption = supportsEncryption
         self.hostPlatform = hostPlatform
+        self.anywhereHost = anywhereHost
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -253,6 +261,7 @@ public struct PairingMessage: Codable, Equatable, Sendable {
         case maximumVideoDimension
         case supportsEncryption
         case hostPlatform
+        case anywhereHost
     }
 }
 

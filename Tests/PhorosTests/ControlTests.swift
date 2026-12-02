@@ -48,6 +48,7 @@ final class ControlTests: XCTestCase {
         (.transportAnswer(TransportOffer(kind: "rtc2", address: "192.168.1.3:40001", info: "v\nq\ncd")),
          #"{"type":"transport_answer","payload":{"kind":"rtc2","address":"192.168.1.3:40001","info":"v\nq\ncd"}}"#),
         (.transportFallback, #"{"type":"transport_fallback"}"#),
+        (.anywhereEnable(enabled: true), #"{"type":"anywhere_enable","payload":{"enabled":true}}"#),
     ]
 
     func testEveryMessageDecodesFromItsShippedJSON() throws {
@@ -77,6 +78,7 @@ final class ControlTests: XCTestCase {
             "media_key",
             "clock_probe", "clock_reply",
             "transport_offer", "transport_answer", "transport_fallback",
+            "anywhere_enable",
         ])
     }
 
