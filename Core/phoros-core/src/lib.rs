@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub mod peer;
+pub mod stun;
+pub mod turn;
 
 /// Status of every call. Zero is success.
 pub const PHOROS_OK: i32 = 0;
@@ -25,6 +27,8 @@ pub const PHOROS_ERR_POISONED: i32 = 4;
 pub const PHOROS_ERR_DESTROYED: i32 = 5;
 /// The send buffer cannot take the message now; retry after the next poll.
 pub const PHOROS_ERR_BUSY: i32 = 6;
+/// The input does not parse, or the call came too late (ICE servers after `run_own_socket`).
+pub const PHOROS_ERR_INVALID: i32 = 7;
 
 /// Largest datagram the core accepts. Anything above is refused, not truncated.
 pub const PHOROS_MAX_DATAGRAM: usize = 65_535;

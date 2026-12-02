@@ -14,7 +14,7 @@ extern "C" {
 
 typedef struct PhorosCore PhorosCore;
 
-enum { PHOROS_OK = 0, PHOROS_ERR_NULL = 1, PHOROS_ERR_TOO_LARGE = 2, PHOROS_ERR_PANIC = 3, PHOROS_ERR_POISONED = 4, PHOROS_ERR_DESTROYED = 5, PHOROS_ERR_BUSY = 6 };
+enum { PHOROS_OK = 0, PHOROS_ERR_NULL = 1, PHOROS_ERR_TOO_LARGE = 2, PHOROS_ERR_PANIC = 3, PHOROS_ERR_POISONED = 4, PHOROS_ERR_DESTROYED = 5, PHOROS_ERR_BUSY = 6, PHOROS_ERR_INVALID = 7 };
 enum { PHOROS_MAX_DATAGRAM = 65535 };
 enum { PHOROS_EVENT_FED = 1, PHOROS_EVENT_DESTROYING = 2 };
 
@@ -59,6 +59,26 @@ int32_t phoros_peer_send_video(PhorosPeer *peer, const uint8_t *bytes, size_t le
 int32_t phoros_peer_set_desired_bitrate(PhorosPeer *peer, uint64_t bits_per_second);
 int32_t phoros_peer_set_service_class(PhorosPeer *peer, int32_t service_class);
 int32_t phoros_peer_stats(PhorosPeer *peer, int64_t *out);
+
+/* ICE servers on the own socket (BEAM-154). Without a call, or with a list holding no usable
+   server, the peer is exactly as before: one host candidate, ICE lite on the host. */
+enum { PHOROS_PEER_EVENT_GATHERED = 16 };   /* value: number of local candidates */
+enum { PHOROS_CANDIDATE_NONE = 0, PHOROS_CANDIDATE_HOST = 1, PHOROS_CANDIDATE_SRFLX = 2, PHOROS_CANDIDATE_PRFLX = 3, PHOROS_CANDIDATE_RELAY = 4 };
+typedef struct PhorosIceStats {
+    uint32_t local_type;               /* PHOROS_CANDIDATE_* of the selected pair's local candidate */
+    uint32_t remote_type;              /* ... and of its remote candidate */
+    uint64_t relayed_bytes_sent;       /* wire bytes sent through this peer's own TURN allocation */
+    uint64_t remote_relay_bytes_sent;  /* bytes sent straight to the other side's relay candidate */
+} PhorosIceStats;
+/* WebRTC JSON: [{"urls": [...], "username"?: "...", "credential"?: "..."}], before run_own_socket. */
+int32_t phoros_peer_set_ice_servers(PhorosPeer *peer, const char *json);
+/* PHOROS_OK once gathering finished (at once without ICE servers), PHOROS_ERR_BUSY on timeout. */
+int32_t phoros_peer_wait_gathered(PhorosPeer *peer, uint32_t timeout_ms);
+/* "<typ> <ip:port>" per line, NUL terminated; returns the length or an error. */
+int32_t phoros_peer_local_candidates(PhorosPeer *peer, char *out, size_t capacity);
+/* The other side's "<typ> <ip:port>" lines, after set_remote; returns how many were added. */
+int32_t phoros_peer_add_remote_candidates(PhorosPeer *peer, const char *list, int64_t now_us);
+int32_t phoros_peer_ice_stats(PhorosPeer *peer, PhorosIceStats *out);
 
 #ifdef __cplusplus
 }

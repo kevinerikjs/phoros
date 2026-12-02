@@ -103,6 +103,10 @@ fn build_mac_cryptokit() {
         });
 
     println!("cargo:rustc-link-search=native={swift_scratch_path}/{arch}-apple-macosx/{profile}");
+    // phoros patch (BEAM-154): Xcode 27's `swift build` (the Swift Build engine) puts the
+    // product under out/Products/<Configuration> instead, as a universal library.
+    let configuration = if profile == "release" { "Release" } else { "Debug" };
+    println!("cargo:rustc-link-search=native={swift_scratch_path}/out/Products/{configuration}");
     println!("cargo:rustc-link-lib=static=cryptokit");
     println!("cargo:rerun-if-changed=swift/Sources/*.swift");
     println!(

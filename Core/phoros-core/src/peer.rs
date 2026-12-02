@@ -6,7 +6,7 @@ use std::ffi::{c_char, c_void, CStr};
 use std::net::{SocketAddr, UdpSocket};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,8 @@ use str0m::rtp::Ssrc;
 use str0m::bwe::Bitrate;
 use str0m::{Candidate, Event, Input, Output, Rtc};
 
-use crate::{PHOROS_ERR_BUSY, PHOROS_ERR_NULL, PHOROS_ERR_PANIC, PHOROS_ERR_POISONED, PHOROS_ERR_TOO_LARGE, PHOROS_MAX_DATAGRAM, PHOROS_OK};
+use crate::turn::{self, Gatherer, Incoming, Kind};
+use crate::{PHOROS_ERR_BUSY, PHOROS_ERR_INVALID, PHOROS_ERR_NULL, PHOROS_ERR_PANIC, PHOROS_ERR_POISONED, PHOROS_ERR_TOO_LARGE, PHOROS_MAX_DATAGRAM, PHOROS_OK};
 
 pub const PHOROS_PEER_EVENT_CONNECTED: u32 = 10;
 pub const PHOROS_PEER_EVENT_CHANNEL_OPEN: u32 = 11;
@@ -34,6 +35,30 @@ pub const PHOROS_CHANNEL_VIDEO: u32 = 100;
 pub const PHOROS_PEER_EVENT_BANDWIDTH: u32 = 14;
 /// The peer asked for a keyframe (RTCP PLI/FIR). Host only.
 pub const PHOROS_PEER_EVENT_KEYFRAME_REQUEST: u32 = 15;
+/// Candidate gathering finished (BEAM-154); the value is the number of local candidates.
+/// Only with ICE servers set.
+pub const PHOROS_PEER_EVENT_GATHERED: u32 = 16;
+
+/// Candidate types in `PhorosIceStats` (0: no pair selected yet).
+pub const PHOROS_CANDIDATE_NONE: u32 = 0;
+pub const PHOROS_CANDIDATE_HOST: u32 = 1;
+pub const PHOROS_CANDIDATE_SRFLX: u32 = 2;
+pub const PHOROS_CANDIDATE_PRFLX: u32 = 3;
+pub const PHOROS_CANDIDATE_RELAY: u32 = 4;
+
+/// The path ICE picked and what went through TURN (BEAM-154).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhorosIceStats {
+    /// `PHOROS_CANDIDATE_*` of the selected pair's local candidate.
+    pub local_type: u32,
+    /// `PHOROS_CANDIDATE_*` of the selected pair's remote candidate.
+    pub remote_type: u32,
+    /// Wire bytes this peer sent through its own TURN allocation.
+    pub relayed_bytes_sent: u64,
+    /// Bytes this peer sent directly to the other side's relay candidate (their TURN carries them).
+    pub remote_relay_bytes_sent: u64,
+}
 
 pub const PHOROS_CODEC_H264: u32 = 0;
 pub const PHOROS_CODEC_H265: u32 = 1;
@@ -67,6 +92,21 @@ struct Inner {
     next_timeout: Option<Instant>,
     /// TWCC has produced an estimate at least once.
     bwe_reported: bool,
+    /// Where str0m sends the transmit in `outbox` from: the host address, or the relay.
+    outbox_from: Option<SocketAddr>,
+    /// ICE servers for the own socket (BEAM-154). Empty: host candidate only, as before.
+    ice_servers: Vec<turn::ServerUrl>,
+    /// Gathering and the TURN client, while the own socket runs with ICE servers.
+    gatherer: Option<Gatherer>,
+    /// Remote candidates as signalled: the bootstrap address plus the `candidates` list.
+    remote_candidates: Vec<(Kind, SocketAddr)>,
+    /// (from, to) of the last DTLS/SRTP datagram: the pair ICE nominated.
+    selected: Option<(SocketAddr, SocketAddr)>,
+    remote_relay_bytes_sent: u64,
+    /// `runOwnSocket` was called; ICE servers can no longer change.
+    running: bool,
+    /// PHOROS_ICE_TRACE: print each check and each change of the pair in use to stderr.
+    ice_trace: bool,
 }
 unsafe impl Send for Inner {}
 
@@ -101,6 +141,8 @@ pub struct PhorosPeer {
     /// When the last datagram was read off the socket (micros since `stats_base`).
     last_recv_us: Arc<std::sync::atomic::AtomicI64>,
     service_class: std::sync::atomic::AtomicI32,
+    /// Set when candidate gathering has finished (at once without ICE servers).
+    gathered: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl Inner {
@@ -121,6 +163,7 @@ impl Inner {
                     self.outbox.clear();
                     self.outbox.extend_from_slice(&t.contents);
                     self.outbox_to = Some(t.destination);
+                    self.outbox_from = Some(t.source);
                     return Ok(true);
                 }
                 Output::Event(event) => self.handle(event, pending),
@@ -276,6 +319,8 @@ pub unsafe extern "C" fn phoros_peer_create(
             rtc, user, on_event, on_data, is_host, local_addr: addr, remote_addr: None,
             base_instant: Instant::now(), base_us: None, channels: Vec::new(),
             outbox: Vec::with_capacity(2048), outbox_to: None, connected: false, next_timeout: None, bwe_reported: false,
+            outbox_from: None, ice_servers: Vec::new(), gatherer: None, remote_candidates: Vec::new(), selected: None,
+            remote_relay_bytes_sent: 0, running: false, ice_trace: false,
         })),
         socket_thread: Mutex::new(None),
         stop: Arc::new(AtomicBool::new(false)),
@@ -286,6 +331,7 @@ pub unsafe extern "C" fn phoros_peer_create(
         wire_delay_max_us: Arc::new(std::sync::atomic::AtomicI64::new(0)),
         last_recv_us: Arc::new(std::sync::atomic::AtomicI64::new(-1)),
         service_class: std::sync::atomic::AtomicI32::new(3),
+        gathered: Arc::new((Mutex::new(true), Condvar::new())),
     });
     Box::into_raw(peer)
 }
@@ -361,6 +407,8 @@ pub unsafe extern "C" fn phoros_peer_set_remote(peer: *mut PhorosPeer, info: *co
         }
         let candidate = Candidate::host(addr, Protocol::Udp).map_err(|_| PHOROS_ERR_NULL)?;
         inner.rtc.add_remote_candidate(candidate);
+        inner.remote_candidates.push((Kind::Host, addr));
+        if let Some(g) = inner.gatherer.as_mut() { g.add_remote_ip(addr.ip(), Instant::now()); }
         let at = inner.instant(now_us);
         inner.rtc.handle_input(Input::Timeout(at)).map_err(|_| PHOROS_ERR_PANIC)?;
         Ok(())
@@ -481,7 +529,8 @@ pub unsafe extern "C" fn phoros_peer_set_desired_bitrate(peer: *mut PhorosPeer, 
 }
 
 /// Design B: the core binds `local_addr` itself and runs the loop on its own thread until
-/// destroy. Callbacks then arrive on that thread.
+/// destroy. Callbacks then arrive on that thread. With ICE servers set, the same socket also
+/// gathers server-reflexive and relay candidates and carries the TURN traffic (BEAM-154).
 #[no_mangle]
 pub unsafe extern "C" fn phoros_peer_run_own_socket(peer: *mut PhorosPeer) -> i32 {
     if peer.is_null() { return PHOROS_ERR_NULL; }
@@ -498,6 +547,27 @@ pub unsafe extern "C" fn phoros_peer_run_own_socket(peer: *mut PhorosPeer) -> i3
         Ok(p) => { let a = p.local_addr().ok(); if let Ok(mut slot) = peer.poke.lock() { *slot = a.map(|_| (p, local)); } a }
         Err(_) => None,
     };
+    // ICE servers: start gathering now. Without them nothing below changes behaviour.
+    let gathered = Arc::clone(&peer.gathered);
+    match inner.lock() {
+        Ok(mut i) => {
+            i.running = true;
+            if !i.ice_servers.is_empty() {
+                // PHOROS_ICE_POLICY=relay: only the relay candidate is used (WebRTC's
+                // iceTransportPolicy "relay"), for testing the TURN path on one machine.
+                let relay_only = std::env::var("PHOROS_ICE_POLICY").map(|v| v == "relay").unwrap_or(false);
+                let provider = sha1_hmac_provider();
+                let hmac: Arc<dyn Fn(&[u8], &[&[u8]]) -> [u8; 20] + Send + Sync> = Arc::new(move |k: &[u8], d: &[&[u8]]| provider.sha1_hmac(k, d));
+                let mut g = Gatherer::start(i.ice_servers.clone(), local, relay_only, hmac, Instant::now());
+                let ips: Vec<std::net::IpAddr> = i.remote_candidates.iter().map(|(_, a)| a.ip()).collect();
+                for ip in ips { g.add_remote_ip(ip, Instant::now()); }
+                i.gatherer = Some(g);
+                i.ice_trace = std::env::var("PHOROS_ICE_TRACE").is_ok();
+                if let Ok(mut done) = gathered.0.lock() { *done = false; }
+            }
+        }
+        Err(_) => return PHOROS_ERR_POISONED,
+    }
     let handle = std::thread::Builder::new().name("phoros-peer".into()).spawn(move || {
         raise_thread_priority();
         let mut buf = vec![0u8; 2000];
@@ -528,8 +598,33 @@ pub unsafe extern "C" fn phoros_peer_run_own_socket(peer: *mut PhorosPeer) -> i3
                 let (_, bytes, to) = delayed.pop_front().unwrap();
                 let _ = socket.send_to(&bytes, to);
             }
-            // drain outbound, then dispatch what the state machine produced, lock released
             let mut pending = Vec::new();
+            // gathering: requests to the STUN/TURN servers, new candidates for str0m
+            {
+                let mut inner = match inner.lock() { Ok(i) => i, Err(_) => return };
+                if inner.gatherer.is_some() {
+                    let now = Instant::now();
+                    let g = inner.gatherer.as_mut().unwrap();
+                    for (bytes, to) in g.poll(now) { let _ = socket.send_to(&bytes, to); }
+                    let fresh = g.take_fresh();
+                    let finished = g.take_gathered(now);
+                    let count = g.candidates().len();
+                    for (kind, addr) in fresh {
+                        let c = match kind {
+                            Kind::Srflx => Candidate::server_reflexive(addr, local, Protocol::Udp),
+                            Kind::Relay => Candidate::relayed(addr, local, Protocol::Udp),
+                            _ => continue,
+                        };
+                        if let Ok(c) = c { inner.rtc.add_local_candidate(c); }
+                    }
+                    if finished {
+                        if let Ok(mut done) = gathered.0.lock() { *done = true; }
+                        gathered.1.notify_all();
+                        pending.push(Pending::Event(PHOROS_PEER_EVENT_GATHERED, count as i64));
+                    }
+                }
+            }
+            // drain outbound, then dispatch what the state machine produced, lock released
             let callbacks;
             loop {
                 let mut inner = match inner.lock() { Ok(i) => i, Err(_) => return };
@@ -548,6 +643,7 @@ pub unsafe extern "C" fn phoros_peer_run_own_socket(peer: *mut PhorosPeer) -> i3
                             if fec_k > 0 && inner.outbox.len() > 200 {
                                 if let Some(repair) = fec.push(&inner.outbox) { out.push((repair, to)); }
                             }
+                            if inner.gatherer.is_some() { out = inner.route(out); }
                             for (bytes, to) in out {
                                 if delay_us > 0 { delayed.push_back((Instant::now() + Duration::from_micros(delay_us), bytes, to)); }
                                 else { let _ = socket.send_to(&bytes, to); }
@@ -571,7 +667,11 @@ pub unsafe extern "C" fn phoros_peer_run_own_socket(peer: *mut PhorosPeer) -> i3
             // sleep until str0m's next timeout, or a datagram
             {
                 let wait = match inner.lock() {
-                    Ok(i) => i.next_timeout.map(|at| at.saturating_duration_since(Instant::now())).unwrap_or(Duration::from_millis(5)),
+                    Ok(i) => {
+                        let mut at = i.next_timeout;
+                        if let Some(g) = i.gatherer.as_ref().and_then(|g| g.next_timeout()) { at = Some(at.map_or(g, |a| a.min(g))); }
+                        at.map(|at| at.saturating_duration_since(Instant::now())).unwrap_or(Duration::from_millis(5))
+                    }
                     Err(_) => return,
                 };
                 let wait = match delayed.front() { Some((at, _, _)) => wait.min(at.saturating_duration_since(Instant::now())), None => wait };
@@ -581,32 +681,216 @@ pub unsafe extern "C" fn phoros_peer_run_own_socket(peer: *mut PhorosPeer) -> i3
                 Ok((_, from)) if Some(from) == poke_addr => {}   // a poke: loop and drain
                 Ok((n, from)) => {
                     last_recv_us.store(stats_base.elapsed().as_micros() as i64, Ordering::Relaxed);
+                    let mut inner = match inner.lock() { Ok(i) => i, Err(_) => return };
+                    // from a STUN/TURN server: a response for the gatherer, or relayed data
+                    // that arrived at the relay address, from the peer it names
+                    let mut source = from;
+                    let mut destination = inner.local_addr;
+                    let mut relayed: Option<Vec<u8>> = None;
+                    if let Some(g) = inner.gatherer.as_mut() {
+                        if g.is_server(from) {
+                            match g.handle_incoming(from, &buf[..n], Instant::now()) {
+                                Incoming::Consumed => continue,
+                                Incoming::Relayed { peer, relay, data } => { source = peer; destination = relay; relayed = Some(data); }
+                                Incoming::NotOurs => {}
+                            }
+                        }
+                    }
+                    let data: &[u8] = match &relayed { Some(d) => d, None => &buf[..n] };
                     // a repair datagram, or a media datagram the decoder tracks for repair
                     let mut datagrams: Vec<Vec<u8>> = Vec::with_capacity(2);
-                    if FecDecoder::is_repair(&buf[..n]) {
-                        if let Some(recovered) = fec_rx.repair(&buf[..n]) { datagrams.push(recovered); }
+                    if FecDecoder::is_repair(data) {
+                        if let Some(recovered) = fec_rx.repair(data) { datagrams.push(recovered); }
                     } else {
-                        if n > 200 { fec_rx.saw(&buf[..n]); }
-                        datagrams.push(buf[..n].to_vec());
+                        if data.len() > 200 { fec_rx.saw(data); }
+                        datagrams.push(data.to_vec());
                     }
-                    let mut inner = match inner.lock() { Ok(i) => i, Err(_) => return };
                     let now_us = start.elapsed().as_micros() as i64;
                     let at = inner.instant(now_us);
-                    let destination = inner.local_addr;
                     for d in datagrams {
                         if let Ok(contents) = DatagramRecv::try_from(&d[..]) {
-                            let _ = inner.rtc.handle_input(Input::Receive(at, Receive { proto: Protocol::Udp, source: from, destination, contents }));
+                            let _ = inner.rtc.handle_input(Input::Receive(at, Receive { proto: Protocol::Udp, source, destination, contents }));
                         }
                     }
                 }
                 Err(_) => {}
             }
         }
+        // on the way out, free the TURN allocation instead of leaving it for its lifetime
+        if let Ok(mut i) = inner.lock() {
+            if let Some((bytes, to)) = i.gatherer.as_mut().and_then(|g| g.close(Instant::now())) { let _ = socket.send_to(&bytes, to); }
+        }
     });
     match handle {
         Ok(h) => { if let Ok(mut t) = peer.socket_thread.lock() { *t = Some(h); } PHOROS_OK }
         Err(_) => PHOROS_ERR_NULL,
     }
+}
+
+impl Inner {
+    /// With ICE servers: datagrams str0m sends from the relay candidate go to the TURN server
+    /// wrapped; under the relay-only policy, anything else is dropped. Also notes the pair in
+    /// use, from the first DTLS/SRTP datagram (STUN checks go to every pair).
+    fn route(&mut self, out: Vec<(Vec<u8>, SocketAddr)>) -> Vec<(Vec<u8>, SocketAddr)> {
+        let Some(g) = self.gatherer.as_mut() else { return out };
+        let from = self.outbox_from;
+        let relay = g.relay();
+        let now = Instant::now();
+        let mut routed = Vec::with_capacity(out.len());
+        for (bytes, to) in out {
+            let is_stun = bytes.first().is_some_and(|b| *b < 4);
+            if from.is_some() && from == relay {
+                if let Some(w) = g.wrap(to, &bytes, now) { routed.push(w); }
+            } else if g.relay_only() {
+                continue;
+            } else {
+                if !is_stun && self.remote_candidates.iter().any(|(k, a)| *k == Kind::Relay && *a == to) {
+                    self.remote_relay_bytes_sent += bytes.len() as u64;
+                }
+                routed.push((bytes.clone(), to));
+            }
+            if !is_stun { if let Some(f) = from {
+                if self.selected != Some((f, to)) && self.ice_trace { eprintln!("[{}] selected {f} -> {to}", if self.is_host { "host" } else { "client" }); }
+                self.selected = Some((f, to));
+            } }
+            if is_stun && self.ice_trace { eprintln!("[{}] stun {:?} -> {to} ({} bytes{})", if self.is_host { "host" } else { "client" }, from, bytes.len(), if from.is_some() && from == relay { ", relayed" } else { "" }); }
+        }
+        routed
+    }
+
+    fn ice_stats(&self) -> PhorosIceStats {
+        let mut stats = PhorosIceStats { remote_relay_bytes_sent: self.remote_relay_bytes_sent, ..Default::default() };
+        let Some(g) = self.gatherer.as_ref() else {
+            // no ICE servers: host to host, as before BEAM-154
+            if self.connected { stats.local_type = PHOROS_CANDIDATE_HOST; stats.remote_type = PHOROS_CANDIDATE_HOST; }
+            return stats;
+        };
+        stats.relayed_bytes_sent = g.relayed_bytes_sent();
+        let Some((from, to)) = self.selected else { return stats };
+        let remote = self.remote_candidates.iter().find(|(_, a)| *a == to).map(|(k, _)| *k);
+        let local = if Some(from) == g.relay() {
+            Kind::Relay
+        } else if remote == Some(Kind::Host) {
+            Kind::Host
+        } else if g.has_srflx() {
+            Kind::Srflx
+        } else {
+            Kind::Prflx
+        };
+        stats.local_type = local.code();
+        stats.remote_type = remote.unwrap_or(Kind::Prflx).code();
+        stats
+    }
+}
+
+/// Sets the ICE servers for `phoros_peer_run_own_socket`, as WebRTC JSON:
+/// `[{"urls": ["stun:…", "turn:…?transport=udp"], "username": "…", "credential": "…"}]`.
+/// Call before `run_own_socket`. A list with no usable server (none, or TURN over TCP/TLS
+/// only) leaves the peer exactly as without the call: host candidate only. On a host it
+/// also turns ICE lite off, since a lite agent only has host candidates and never sends a
+/// check, which hole punching needs.
+#[no_mangle]
+pub unsafe extern "C" fn phoros_peer_set_ice_servers(peer: *mut PhorosPeer, json: *const c_char) -> i32 {
+    if peer.is_null() { return PHOROS_ERR_NULL; }
+    let Some(json) = cstr(json) else { return PHOROS_ERR_NULL };
+    let peer = &*peer;
+    match guard(|| {
+        let servers = turn::parse_ice_servers(&json).map_err(|_| PHOROS_ERR_INVALID)?;
+        let urls = turn::server_urls(&servers);
+        let mut inner = peer.inner.lock().map_err(|_| PHOROS_ERR_POISONED)?;
+        if inner.running { return Err(PHOROS_ERR_INVALID); }
+        if !urls.is_empty() && inner.is_host { inner.rtc.direct_api().set_ice_lite(false); }
+        inner.ice_servers = urls;
+        Ok(())
+    }) { Ok(()) => PHOROS_OK, Err(e) => e }
+}
+
+/// Blocks until candidate gathering finishes, at most `timeout_ms`. `PHOROS_OK` when it has
+/// (at once without ICE servers), `PHOROS_ERR_BUSY` on timeout. Gathering itself gives up
+/// 1.5 s after `run_own_socket`.
+#[no_mangle]
+pub unsafe extern "C" fn phoros_peer_wait_gathered(peer: *mut PhorosPeer, timeout_ms: u32) -> i32 {
+    if peer.is_null() { return PHOROS_ERR_NULL; }
+    let peer = &*peer;
+    let (lock, cv) = &*peer.gathered;
+    let Ok(done) = lock.lock() else { return PHOROS_ERR_POISONED };
+    match cv.wait_timeout_while(done, Duration::from_millis(timeout_ms as u64), |d| !*d) {
+        Ok((done, _)) => if *done { PHOROS_OK } else { PHOROS_ERR_BUSY },
+        Err(_) => PHOROS_ERR_POISONED,
+    }
+}
+
+/// Writes the local candidates, one `"<typ> <ip:port>"` per line (`host`, `srflx`, `relay`),
+/// NUL terminated. Returns the length, or `PHOROS_ERR_TOO_LARGE` if `capacity` is short.
+/// Without ICE servers: the one host candidate.
+#[no_mangle]
+pub unsafe extern "C" fn phoros_peer_local_candidates(peer: *mut PhorosPeer, out: *mut c_char, capacity: usize) -> i32 {
+    if peer.is_null() || out.is_null() { return PHOROS_ERR_NULL; }
+    let peer = &*peer;
+    match guard(|| {
+        let inner = peer.inner.lock().map_err(|_| PHOROS_ERR_POISONED)?;
+        let lines: Vec<String> = match inner.gatherer.as_ref() {
+            Some(g) => g.candidates().iter().map(|(k, a)| format!("{} {}", k.name(), a)).collect(),
+            None => vec![format!("host {}", inner.local_addr)],
+        };
+        let text = lines.join("\n");
+        let bytes = text.as_bytes();
+        if bytes.len() + 1 > capacity { return Err(PHOROS_ERR_TOO_LARGE); }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out as *mut u8, bytes.len());
+        *out.add(bytes.len()) = 0;
+        Ok(bytes.len() as i32)
+    }) { Ok(n) => n, Err(e) => e }
+}
+
+/// Adds the other side's candidates, one `"<typ> <ip:port>"` per line (`host`, `srflx`,
+/// `relay`; other lines are skipped). Call after `set_remote`. Returns how many were added.
+#[no_mangle]
+pub unsafe extern "C" fn phoros_peer_add_remote_candidates(peer: *mut PhorosPeer, list: *const c_char, now_us: i64) -> i32 {
+    if peer.is_null() { return PHOROS_ERR_NULL; }
+    let Some(list) = cstr(list) else { return PHOROS_ERR_NULL };
+    let peer = &*peer;
+    let result = guard(|| {
+        let mut inner = peer.inner.lock().map_err(|_| PHOROS_ERR_POISONED)?;
+        let mut added = 0;
+        for line in list.lines() {
+            let Some((kind, addr)) = turn::parse_candidate(line) else { continue };
+            let c = match kind {
+                Kind::Host => Candidate::host(addr, Protocol::Udp),
+                Kind::Srflx | Kind::Prflx => Candidate::server_reflexive(addr, addr, Protocol::Udp),
+                Kind::Relay => Candidate::relayed(addr, addr, Protocol::Udp),
+            };
+            let Ok(c) = c else { continue };
+            if inner.remote_candidates.iter().any(|(k, a)| *k == kind && *a == addr) { continue; }
+            inner.rtc.add_remote_candidate(c);
+            inner.remote_candidates.push((kind, addr));
+            if let Some(g) = inner.gatherer.as_mut() { g.add_remote_ip(addr.ip(), Instant::now()); }
+            added += 1;
+        }
+        let at = inner.instant(now_us);
+        inner.rtc.handle_input(Input::Timeout(at)).map_err(|_| PHOROS_ERR_PANIC)?;
+        Ok(added)
+    });
+    if let Ok(p) = peer.poke.lock() {
+        if let Some((sock, to)) = p.as_ref() { let _ = sock.send_to(&[0u8], to); }
+    }
+    match result { Ok(n) => n, Err(e) => e }
+}
+
+/// The selected pair's candidate types and the bytes that went through TURN.
+#[no_mangle]
+pub unsafe extern "C" fn phoros_peer_ice_stats(peer: *mut PhorosPeer, out: *mut PhorosIceStats) -> i32 {
+    if peer.is_null() || out.is_null() { return PHOROS_ERR_NULL; }
+    let peer = &*peer;
+    match guard(|| {
+        let inner = peer.inner.lock().map_err(|_| PHOROS_ERR_POISONED)?;
+        *out = inner.ice_stats();
+        Ok(())
+    }) { Ok(()) => PHOROS_OK, Err(e) => e }
+}
+
+/// HMAC-SHA1 from the platform's crypto provider, for STUN/TURN message integrity.
+pub fn sha1_hmac_provider() -> &'static dyn str0m::crypto::Sha1HmacProvider {
+    crypto_provider().sha1_hmac_provider
 }
 
 /// Sets SO_NET_SERVICE_TYPE on the socket: 0 best effort, 3 video (NET_SERVICE_TYPE_VI, the

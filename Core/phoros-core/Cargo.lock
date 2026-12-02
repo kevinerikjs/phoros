@@ -804,6 +804,7 @@ dependencies = [
 name = "phoros-core"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "str0m",
  "str0m-apple-crypto",
  "str0m-rust-crypto",

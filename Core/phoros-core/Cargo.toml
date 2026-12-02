@@ -18,6 +18,8 @@ rust-crypto = ["dep:str0m-rust-crypto", "str0m/rust-crypto"]
 [dependencies]
 str0m = { version = "0.23", default-features = false }
 str0m-rust-crypto = { version = "0.6", optional = true }
+# The ICE server list arrives as WebRTC JSON (BEAM-154).
+serde_json = "1"
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 str0m = { version = "0.23", default-features = false, features = ["apple-crypto"] }
