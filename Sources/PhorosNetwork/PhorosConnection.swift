@@ -15,6 +15,11 @@ public enum PhorosConnectionEnd: Error, Sendable {
     case secureChannelFailed(SecureChannelError)
     /// `cancel()` was called.
     case cancelled
+    /// A byte pipe (`init(pipe:)`) closed with this code and reason: a WebSocket close code
+    /// such as 4404 from the Beam Anywhere server, an HTTP status when the upgrade was
+    /// refused, or nil for a transport failure. A normal close (1000, 1001) is
+    /// `.closedByPeer`. Since 1.8.0.
+    case pipeClosed(code: Int?, reason: String?)
 }
 
 /// Whether a connection is encrypted, and how. See `SecureChannel`.
@@ -31,7 +36,8 @@ public enum PhorosConnectionSecurity: Sendable {
     case host(storedSecret: @Sendable (String) -> SharedSecret?, allowsPlaintext: Bool)
 }
 
-/// One length-prefixed Phoros connection over Network.framework.
+/// One length-prefixed Phoros connection over Network.framework, or over any reliable
+/// byte pipe (`init(pipe:)`, such as the Beam Anywhere WebSocket).
 ///
 /// Wraps an `NWConnection` with the receive loop every peer otherwise
 /// hand-writes: read a four-byte length, bound it, read the body, classify it
@@ -71,7 +77,11 @@ public final class PhorosConnection: @unchecked Sendable {
     /// Seconds a client waits for `secure_accept`.
     public var handshakeTimeout: TimeInterval = 10
 
+    /// The TCP connection. On a connection made with `init(pipe:)` this is an unstarted
+    /// placeholder whose `currentPath` is nil; use `pipe` there.
     public let connection: NWConnection
+    /// The byte pipe of a connection made with `init(pipe:)`, else nil.
+    public let pipe: PhorosBytePipe?
     public let security: PhorosConnectionSecurity
     private let queue: DispatchQueue
     private var ended = false
@@ -126,6 +136,7 @@ public final class PhorosConnection: @unchecked Sendable {
         queue: DispatchQueue = DispatchQueue(label: "phoros.connection", qos: .userInteractive)
     ) {
         connection = NWConnection(to: endpoint, using: parameters)
+        pipe = nil
         self.security = security
         self.maximumFrameLength = maximumFrameLength
         self.queue = queue
@@ -139,6 +150,22 @@ public final class PhorosConnection: @unchecked Sendable {
         queue: DispatchQueue = DispatchQueue(label: "phoros.connection", qos: .userInteractive)
     ) {
         self.connection = connection
+        pipe = nil
+        self.security = security
+        self.maximumFrameLength = maximumFrameLength
+        self.queue = queue
+    }
+
+    /// A connection over a byte pipe instead of TCP: the same framing, encryption and
+    /// callbacks. `onWaiting` never fires; the pipe's close arrives as `.pipeClosed`.
+    public init(
+        pipe: PhorosBytePipe,
+        security: PhorosConnectionSecurity = .none,
+        maximumFrameLength: Int = 8 << 20,
+        queue: DispatchQueue = DispatchQueue(label: "phoros.connection", qos: .userInteractive)
+    ) {
+        self.pipe = pipe
+        connection = NWConnection(host: "0.0.0.0", port: 9, using: .tcp)
         self.security = security
         self.maximumFrameLength = maximumFrameLength
         self.queue = queue
@@ -148,6 +175,22 @@ public final class PhorosConnection: @unchecked Sendable {
         switch security {
         case .none: break
         case .client, .host: sendLock.withLock { holdsSends = true }
+        }
+        if let pipe {
+            pipe.start(queue: queue) { [weak self] event in
+                guard let self else { return }
+                switch event {
+                case .ready:
+                    self.becameReady()
+                case .bytes(let data):
+                    self.pipeBuffer.append(data)
+                    self.drainPipe()
+                case .closed(let code, let reason):
+                    if code == 1000 || code == 1001 { self.end(.closedByPeer) }
+                    else { self.end(.pipeClosed(code: code, reason: reason)) }
+                }
+            }
+            return
         }
         connection.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
@@ -168,7 +211,25 @@ public final class PhorosConnection: @unchecked Sendable {
     }
 
     public func cancel() {
+        if let pipe {
+            pipe.close()
+            queue.async { [weak self] in self?.end(.cancelled) }
+            return
+        }
         connection.cancel()
+    }
+
+    /// Hands bytes to the TCP connection or the pipe.
+    private func transmit(_ data: Data, completion: ((NWError?) -> Void)?) {
+        guard let pipe else {
+            connection.send(content: data, completion: .contentProcessed { error in completion?(error) })
+            return
+        }
+        pipe.write(data) { error in
+            // The send completion type predates pipes; a pipe failure maps to a reset, and
+            // the pipe's own close reason arrives through `onEnd`.
+            completion?(error == nil ? nil : NWError.posix(.ECONNRESET))
+        }
     }
 
     private func becameReady() {
@@ -179,7 +240,7 @@ public final class PhorosConnection: @unchecked Sendable {
         case .client(let mode):
             let client = SecureChannelClient(mode: mode)
             phase = .clientHandshake(client)
-            connection.send(content: client.hello().encoded().lengthPrefixed(), completion: .contentProcessed { _ in })
+            transmit(client.hello().encoded().lengthPrefixed(), completion: nil)
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now() + handshakeTimeout)
             timer.setEventHandler { [weak self] in self?.end(.secureChannelFailed(.timedOut)) }
@@ -188,7 +249,12 @@ public final class PhorosConnection: @unchecked Sendable {
         case .host:
             phase = .hostFirstFrame
         }
-        receiveLength()
+        if pipe != nil {
+            pipeLive = true
+            drainPipe()
+        } else {
+            receiveLength()
+        }
     }
 
     /// Sends one frame. `frame` is a packet or a bare JSON message; the length
@@ -213,7 +279,7 @@ public final class PhorosConnection: @unchecked Sendable {
         sendLock.lock()
         defer { sendLock.unlock() }
         guard sending != nil || holdsSends else {
-            connection.send(content: framed, completion: .contentProcessed(completion))
+            transmit(framed, completion: completion)
             return framed.count
         }
         let frames = Self.split(framed)
@@ -228,7 +294,7 @@ public final class PhorosConnection: @unchecked Sendable {
             guard let sealed = sealLocked(frame) else { return 0 }
             out.append(sealed.lengthPrefixed())
         }
-        connection.send(content: out, completion: .contentProcessed(completion))
+        transmit(out, completion: completion)
         return out.count
     }
 
@@ -241,9 +307,7 @@ public final class PhorosConnection: @unchecked Sendable {
         } else {
             body = frame
         }
-        connection.send(content: body.lengthPrefixed(), completion: .contentProcessed { error in
-            completion?(error)
-        })
+        transmit(body.lengthPrefixed(), completion: completion)
     }
 
     /// Caller holds `sendLock`.
@@ -279,6 +343,37 @@ public final class PhorosConnection: @unchecked Sendable {
     }
 
     // MARK: Receive loop
+
+    /// Pipe receive side, connection queue only: bytes not yet parsed into frames, and
+    /// whether the connection is past `becameReady`.
+    private var pipeBuffer = Data()
+    private var pipeOffset = 0
+    private var pipeLive = false
+
+    /// Parses every whole frame in `pipeBuffer`, the same checks as the TCP loop.
+    private func drainPipe() {
+        guard pipeLive else { return }
+        while !ended {
+            let available = pipeBuffer.count - pipeOffset
+            guard available >= LengthPrefix.size,
+                  let length = LengthPrefix.length(in: pipeBuffer[(pipeBuffer.startIndex + pipeOffset)...]) else { break }
+            guard length <= receiveLimit else {
+                return end(.protocolViolation(.frameTooLarge(announced: length, limit: receiveLimit)))
+            }
+            let total = LengthPrefix.size + Int(length)
+            guard available >= total else { break }
+            let start = pipeBuffer.startIndex + pipeOffset + LengthPrefix.size
+            let body = Data(pipeBuffer[start..<(start + Int(length))])
+            pipeOffset += total
+            if length > 0, !handleBody(body) { return }
+        }
+        // compact once the consumed prefix is large, so the buffer does not grow forever
+        if pipeOffset > 0, pipeOffset >= 64 << 10 || pipeOffset == pipeBuffer.count {
+            pipeBuffer.removeSubrange(pipeBuffer.startIndex..<(pipeBuffer.startIndex + pipeOffset))
+            pipeBuffer = Data(pipeBuffer)
+            pipeOffset = 0
+        }
+    }
 
     private var receiveLimit: Int {
         if case .plaintext = phase { return maximumFrameLength }
@@ -352,15 +447,15 @@ public final class PhorosConnection: @unchecked Sendable {
                 switch SecureChannelHost.accept(hello, storedSecret: storedSecret) {
                 case .accepted(let reply, let keys):
                     // The accept goes out in the clear, ahead of anything held.
-                    connection.send(content: reply.encoded().lengthPrefixed(), completion: .contentProcessed { _ in })
+                    transmit(reply.encoded().lengthPrefixed(), completion: nil)
                     enterSealed(keys)
                     onReady?()
                     return !ended
                 case .rejected(let reply, let error):
                     // End once the reject has left, so the client can tell "pair again" from a drop.
-                    connection.send(content: reply.encoded().lengthPrefixed(), completion: .contentProcessed { [weak self] _ in
+                    transmit(reply.encoded().lengthPrefixed()) { [weak self] _ in
                         self?.queue.async { self?.end(.secureChannelFailed(error)) }
-                    })
+                    }
                     return false
                 }
             }
@@ -402,7 +497,7 @@ public final class PhorosConnection: @unchecked Sendable {
         guard !ended else { return }
         ended = true
         handshakeTimer?.cancel(); handshakeTimer = nil
-        connection.cancel()
+        if let pipe { pipe.close() } else { connection.cancel() }
         onEnd?(reason)
     }
 }
