@@ -227,6 +227,7 @@ JSON object. `type` is required. Every other key is optional and omitted when no
 | `hostPlatform` | string | pair_success, auth_success | the host's operating system: `windows` from Beacon for Windows. Absent means macOS. For labels only (Ctrl, Alt, Win instead of ⌘, ⌥, ⌃); the wire is the same. Added in package 1.8.0 |
 | `anywhereHost` | string | pair_success, auth_success | the host's Beam Anywhere ID (32 lowercase hex characters). A client with Beam Anywhere stores it per host and connects through the Anywhere server with it. Absent means the host does not support Beam Anywhere. Added in package 1.8.0 |
 | `supportsDesktopInput` | bool | pair_success, auth_success | host acts on `media_key.keyEvent`, `pointer.phase == "hover"` and `pointer.button == "middle"`: a full desktop keyboard and mouse. A viewer sends those only to a host that set it. Added in package 1.8.0 |
+| `inputNeedsPermission` | bool | pair_success, auth_success | the host would replay keyboard and mouse input but its operating system hasn't allowed it yet (macOS Accessibility), so input is dropped. The client shows the stream as view only and says so. Added in package 1.8.0 |
 | `clientKind` | string | hello, auth_request | `beacon-mac` or `beacon-windows` when the client is a Beacon viewer. Absent means Beam. For labels and icons in the host's device list only. Added in package 1.8.0 |
 
 Codec lists are strings, not enums. An unknown future codec then cannot fail decoding of the message that carries the credentials. Receivers ignore unknown names.

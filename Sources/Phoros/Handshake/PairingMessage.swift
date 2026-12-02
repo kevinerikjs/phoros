@@ -156,6 +156,12 @@ public struct PairingMessage: Codable, Equatable, Sendable {
     /// `.authSuccess`. Added in package 1.8.0.
     public var supportsDesktopInput: Bool?
 
+    /// `true` from a host that would replay the client's keyboard and mouse but has not been
+    /// given the operating system's permission to (macOS Accessibility): input is dropped
+    /// until someone allows it on that computer. A client shows the stream as view only and
+    /// says so. Sent on `.pairSuccess` and `.authSuccess`. Added in package 1.8.0.
+    public var inputNeedsPermission: Bool?
+
     /// Buttons the host would like the client to show, in order. Absent means
     /// the client shows its built-in media keys.
     public var controls: [ControlButton]?
@@ -230,6 +236,7 @@ public struct PairingMessage: Codable, Equatable, Sendable {
         hostPlatform: String? = nil,
         anywhereHost: String? = nil,
         supportsDesktopInput: Bool? = nil,
+        inputNeedsPermission: Bool? = nil,
         clientKind: String? = nil
     ) {
         self.type = type
@@ -259,6 +266,7 @@ public struct PairingMessage: Codable, Equatable, Sendable {
         self.hostPlatform = hostPlatform
         self.anywhereHost = anywhereHost
         self.supportsDesktopInput = supportsDesktopInput
+        self.inputNeedsPermission = inputNeedsPermission
         self.clientKind = clientKind
     }
 
@@ -278,6 +286,7 @@ public struct PairingMessage: Codable, Equatable, Sendable {
         case hostPlatform
         case anywhereHost
         case supportsDesktopInput
+        case inputNeedsPermission
         case clientKind
     }
 }

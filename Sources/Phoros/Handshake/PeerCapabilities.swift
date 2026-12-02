@@ -66,6 +66,10 @@ public struct PeerCapabilities: Equatable, Sendable {
     /// The host acts on `MediaKeyCommand.keyEvent`, pointer phase `hover` and button `middle`.
     public var supportsDesktopInput: Bool
 
+    /// The host drops keyboard and mouse input until its operating system allows it.
+    /// See `PairingMessage.inputNeedsPermission`.
+    public var inputNeedsPermission: Bool
+
     /// The client's kind (`"beacon-mac"`, `"beacon-windows"`), nil for Beam.
     public var clientKind: String?
 
@@ -95,6 +99,7 @@ public struct PeerCapabilities: Equatable, Sendable {
         hostPlatform = message.hostPlatform
         anywhereHost = message.anywhereHost.flatMap { $0.isEmpty ? nil : $0 }
         supportsDesktopInput = message.supportsDesktopInput ?? false
+        inputNeedsPermission = message.inputNeedsPermission ?? false
         clientKind = message.clientKind.flatMap { $0.isEmpty ? nil : $0 }
         maximumFrameRate = message.maximumFrameRate.flatMap { $0 > 0 ? $0 : nil }
     }

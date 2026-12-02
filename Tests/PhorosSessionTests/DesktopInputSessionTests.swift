@@ -18,6 +18,23 @@ final class DesktopInputSessionTests: XCTestCase {
             return XCTFail("not paired")
         }
         XCTAssertNil(older.supportsDesktopInput, "absent, not false, from a host without it")
+        XCTAssertNil(older.inputNeedsPermission)
+    }
+
+    func testInputNeedsPermissionReachesTheClient() {
+        let secret = SharedSecret.generate()
+        let client = ClientCapabilities(deviceName: "Viewer", deviceID: "v", clientKind: "beacon-mac")
+        let outcome = HostAuthenticator.authenticate(
+            client.authRequest(secret: secret),
+            storedSecret: { $0 == "v" ? secret : nil },
+            capabilities: HostCapabilities(supportsDesktopInput: true, inputNeedsPermission: true)
+        )
+        guard case .authenticated(let session) = outcome else { return XCTFail("not authenticated") }
+        XCTAssertEqual(session.reply.inputNeedsPermission, true)
+        let data = try? JSONEncoder().encode(session.reply)
+        let decoded = data.flatMap { try? JSONDecoder().decode(PairingMessage.self, from: $0) }
+        XCTAssertEqual(decoded.map(PeerCapabilities.init)?.inputNeedsPermission, true)
+        XCTAssertEqual(PeerCapabilities(PairingMessage(type: .authSuccess)).inputNeedsPermission, false)
     }
 
     func testAuthSuccessCarriesDesktopInputAndClientKindReachesTheHost() {
