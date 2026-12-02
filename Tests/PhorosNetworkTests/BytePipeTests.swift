@@ -304,6 +304,47 @@ final class WebSocketPipeLiveTests: XCTestCase {
         wait(for: [ended], timeout: 2)
     }
 
+    /// Callers hand the pipe a global (concurrent) queue. Sends from many threads at once must
+    /// still leave whole and in each sender's order (BEAM-155: they raced, which corrupted the
+    /// stream or crashed in the send).
+    func testConcurrentSendsOnAGlobalQueueStayWhole() throws {
+        let port = try startServer(headers: { _ in }, largest: { _ in })
+        let pipe = PhorosWebSocketPipe(url: URL(string: "ws://127.0.0.1:\(port)/v1/session?id=s1")!, readyMessageType: "ready")
+        let link = PhorosConnection(pipe: pipe, queue: .global(qos: .userInteractive))
+        let ready = expectation(description: "ready")
+        link.onReady = { ready.fulfill() }
+        let senders = 8, each = 150
+        let echoed = expectation(description: "echoed"); echoed.expectedFulfillmentCount = senders * each
+        let lock = NSLock()
+        var seen: [Int: [Int]] = [:]
+        var broken = 0
+        link.onFrame = { frame in
+            guard case .message(let json) = frame,
+                  let o = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
+                  let sender = o["s"] as? Int, let n = o["n"] as? Int else {
+                lock.withLock { broken += 1 }
+                echoed.fulfill()
+                return
+            }
+            lock.withLock { seen[sender, default: []].append(n) }
+            echoed.fulfill()
+        }
+        link.start()
+        wait(for: [ready], timeout: 5)
+        DispatchQueue.concurrentPerform(iterations: senders) { sender in
+            for n in 0..<each {
+                let pad = String(repeating: "x", count: (n * 37) % 900)
+                link.send(Data(#"{"s":\#(sender),"n":\#(n),"p":"\#(pad)"}"#.utf8))
+            }
+        }
+        wait(for: [echoed], timeout: 20)
+        lock.withLock {
+            XCTAssertEqual(broken, 0)
+            for sender in 0..<senders { XCTAssertEqual(seen[sender], Array(0..<each), "sender \(sender) in order") }
+        }
+        link.cancel()
+    }
+
     func testServerCloseCodeArrives() throws {
         let port = try startServer(headers: { _ in }, largest: { _ in }, closeWith: .privateCode(4404))
         let pipe = PhorosWebSocketPipe(url: URL(string: "ws://127.0.0.1:\(port)/v1/connect?host=x")!, readyMessageType: "ready")

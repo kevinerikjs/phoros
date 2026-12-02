@@ -99,7 +99,12 @@ public final class PhorosWebSocketPipe: NSObject, PhorosBytePipe, @unchecked Sen
         return out
     }
 
-    public func start(queue: DispatchQueue, onEvent: @escaping (PhorosBytePipeEvent) -> Void) {
+    public func start(queue target: DispatchQueue, onEvent: @escaping (PhorosBytePipeEvent) -> Void) {
+        // A serial queue of the pipe's own on top of the caller's: the state below assumes one
+        // thread at a time, and callers pass global (concurrent) queues. On one, two writes
+        // raced on the outbox: frames went out of order (the far end's decryption failed) or
+        // a send read freed memory (BEAM-155).
+        let queue = DispatchQueue(label: "phoros.websocket-pipe", qos: .userInteractive, target: target)
         let first = queueLock.withLock { () -> Bool in
             guard _queue == nil else { return false }
             _queue = queue
