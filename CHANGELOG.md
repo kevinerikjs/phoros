@@ -12,7 +12,7 @@ Protocol version stays 1. Additive on the wire. Two source changes for exhaustiv
 - `hostPlatform` on `pair_success` and `auth_success` (BEAM-76): `windows` from Beacon for Windows, absent from a Mac.
 - `phoros-core` builds off Apple platforms with the `rust-crypto` feature (BEAM-150), for Beacon for Windows.
 - Source changes: `ControlMessage` has a new case, `.anywhereEnable`, and `PhorosConnectionEnd` has `.pipeClosed(code:reason:)`. A switch over either that lists every case needs one more. `PeerEvent` has `.gathered(candidates:)`.
-- The vendored apple-cryptokit-rs also finds the library where Xcode 27's `swift build` puts it.
+- The vendored apple-cryptokit-rs asks Xcode 27's `swift build` for the native build engine, whose library links into the release XCFramework (the Swift Build engine makes its entry points local).
 
 ## 1.7.0
 
