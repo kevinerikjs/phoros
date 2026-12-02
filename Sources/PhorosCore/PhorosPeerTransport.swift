@@ -60,13 +60,17 @@ public final class PhorosPeerTransport: PhorosRealtimeTransport {
     private var lastAckedFrame: UInt32 = 0
     private var lastAckAt = Date()
     private var lastSendAt = Date.distantPast
+    /// When the oldest frame still waiting for an acknowledgement went out.
+    private var firstUnackedAt = Date.distantPast
     /// Host-side liveness: frames have gone out on this transport and none was acknowledged
     /// for `threshold`. A link that died without ICE noticing shows up here; the host then
     /// moves media back to its other transport.
     public func isStalled(threshold: TimeInterval) -> Bool {
-        // something sent since the last ack, and that ack is older than the threshold
+        // Something sent since the last ack, and the oldest unacknowledged frame is older than
+        // the threshold. Timing from the last ack instead stalled every still screen: frames a
+        // couple of seconds apart made the last ack "old" the moment the next frame went out.
         guard lastSendAt > lastAckAt else { return false }
-        return Date().timeIntervalSince(lastAckAt) > threshold
+        return Date().timeIntervalSince(max(firstUnackedAt, lastAckAt)) > threshold
     }
     private var heldSince = Date()
 
@@ -266,7 +270,9 @@ public final class PhorosPeerTransport: PhorosRealtimeTransport {
     }
 
     private func sendVideoNow(_ annexB: Data, presentationTimestamp: Int64, isKeyframe: Bool) {
-        lastSendAt = Date()
+        let now = Date()
+        if lastSendAt <= lastAckAt { firstUnackedAt = now }  // starts a new wait for an ack
+        lastSendAt = now
         let number = frameNumber
         frameNumber &+= 1
         onTrace?(.videoQueued(frame: number, presentationTimestamp: presentationTimestamp, bytes: annexB.count))
