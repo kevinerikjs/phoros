@@ -271,6 +271,58 @@ fn crypto_provider() -> str0m::crypto::CryptoProvider {
     { str0m_rust_crypto::default_provider() }
 }
 
+/// Datagram target for a session on one network: str0m's 1150 is sized for the public
+/// internet; on a LAN 1400 fits a 1500 MTU and sends ~18% fewer packets for the same
+/// bitrate, which is what the phone's Wi-Fi taxes. PHOROS_MTU overrides.
+fn lan_mtu() -> usize {
+    std::env::var("PHOROS_MTU").ok().and_then(|v| v.parse().ok()).unwrap_or(1400)
+}
+
+/// Datagram target once ICE servers are set (Beam Anywhere, BEAM-154): the path may be a TURN
+/// relay (ChannelData or a Send indication wraps every datagram) or a cellular or tunnelled
+/// link with a smaller MTU, where 1400-byte video datagrams were dropped while small audio
+/// ones got through. 1150 is str0m's internet default. PHOROS_MTU still overrides.
+fn internet_mtu() -> usize {
+    std::env::var("PHOROS_MTU").ok().and_then(|v| v.parse().ok()).unwrap_or(1150)
+}
+
+fn new_rtc(is_host: bool, addr: SocketAddr, mtu: usize) -> Result<Rtc, i32> {
+    let provider = Arc::new(crypto_provider());
+    // NACKs go out as soon as a gap is seen (str0m's default waits up to 33 ms); the
+    // interval is a phoros patch on the vendored crate. PHOROS_NACK_MS overrides.
+    let nack_ms: u64 = std::env::var("PHOROS_NACK_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    // The receive buffer waits this many frames for a repair before it gives up on a gap
+    // (str0m's default is 30, 300 ms at 100 fps). Six frames leave room for several NACK
+    // rounds on Wi-Fi and bound the stall; the PLI then fetches a keyframe.
+    let hold_back: usize = std::env::var("PHOROS_HOLD_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+    // Datagram target: `mtu` (lan_mtu or internet_mtu).
+    let mut builder = Rtc::builder()
+        .set_crypto_provider(provider)
+        .set_mtu(mtu..=1500)
+        .set_nack_min_interval(Duration::from_millis(nack_ms))
+        .set_reordering_size_video(hold_back)
+        .set_ice_lite(is_host)
+        .set_local_ice_credentials(IceCreds::new())
+        .clear_codecs();
+    // H.264 (packetization mode 1, high profile) and H.265, each with an RTX stream, so
+    // str0m packetizes the Annex B frames the encoder produces and can resend on NACK.
+    // PHOROS_NO_RTX=1: no retransmission stream (experiment); a lost packet is then a gap.
+    let no_rtx = std::env::var("PHOROS_NO_RTX").map(|v| v == "1").unwrap_or(false);
+    builder.codec_config().add_h264(PT_H264.into(), if no_rtx { None } else { Some(PT_H264_RTX.into()) }, true, 0x64_00_1f);
+    builder.codec_config().add_h265(PT_H265.into(), if no_rtx { None } else { Some(PT_H265_RTX.into()) }, 1, 0, 120);
+    // The bandwidth estimator is on: its estimate drives the encoder through the
+    // BANDWIDTH event. Its pacer is neutered in the vendored str0m (packets leave as
+    // they exist); paced at the estimate it held frames for hundreds of ms.
+    // PHOROS_BWE=0 turns the estimator off for experiments.
+    let bwe = std::env::var("PHOROS_BWE").map(|v| v != "0").unwrap_or(true);
+    if is_host && bwe { builder = builder.enable_bwe(Some(Bitrate::kbps(4_000))); }
+    let mut rtc = builder.build(Instant::now());
+    rtc.direct_api().set_ice_controlling(!is_host);
+    let candidate = Candidate::host(addr, Protocol::Udp).map_err(|_| PHOROS_ERR_NULL)?;
+    rtc.add_local_candidate(candidate);
+    Ok(rtc)
+}
+
 /// Creates a peer bound (logically) to `local_addr` ("ip:port"). A host runs ICE lite and
 /// answers DTLS; a client controls ICE and starts DTLS. `owns_socket` = design B: the core
 /// binds the address itself and runs its own thread; feed and poll are then not used.
@@ -280,45 +332,7 @@ pub unsafe extern "C" fn phoros_peer_create(
     is_host: bool, local_addr: *const c_char,
 ) -> *mut PhorosPeer {
     let Some(addr) = cstr(local_addr).and_then(|s| s.parse::<SocketAddr>().ok()) else { return std::ptr::null_mut() };
-    let built = guard(|| {
-        let provider = Arc::new(crypto_provider());
-        // NACKs go out as soon as a gap is seen (str0m's default waits up to 33 ms); the
-        // interval is a phoros patch on the vendored crate. PHOROS_NACK_MS overrides.
-        let nack_ms: u64 = std::env::var("PHOROS_NACK_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
-        // The receive buffer waits this many frames for a repair before it gives up on a gap
-        // (str0m's default is 30, 300 ms at 100 fps). Six frames leave room for several NACK
-        // rounds on Wi-Fi and bound the stall; the PLI then fetches a keyframe.
-        let hold_back: usize = std::env::var("PHOROS_HOLD_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
-        // Datagram target: str0m's 1150 is sized for the public internet; on a LAN 1400 fits
-        // a 1500 MTU and sends ~18% fewer packets for the same bitrate, which is what the
-        // phone's Wi-Fi taxes. PHOROS_MTU overrides.
-        let mtu: usize = std::env::var("PHOROS_MTU").ok().and_then(|v| v.parse().ok()).unwrap_or(1400);
-        let mut builder = Rtc::builder()
-            .set_crypto_provider(provider)
-            .set_mtu(mtu..=1500)
-            .set_nack_min_interval(Duration::from_millis(nack_ms))
-            .set_reordering_size_video(hold_back)
-            .set_ice_lite(is_host)
-            .set_local_ice_credentials(IceCreds::new())
-            .clear_codecs();
-        // H.264 (packetization mode 1, high profile) and H.265, each with an RTX stream, so
-        // str0m packetizes the Annex B frames the encoder produces and can resend on NACK.
-        // PHOROS_NO_RTX=1: no retransmission stream (experiment); a lost packet is then a gap.
-        let no_rtx = std::env::var("PHOROS_NO_RTX").map(|v| v == "1").unwrap_or(false);
-        builder.codec_config().add_h264(PT_H264.into(), if no_rtx { None } else { Some(PT_H264_RTX.into()) }, true, 0x64_00_1f);
-        builder.codec_config().add_h265(PT_H265.into(), if no_rtx { None } else { Some(PT_H265_RTX.into()) }, 1, 0, 120);
-        // The bandwidth estimator is on: its estimate drives the encoder through the
-        // BANDWIDTH event. Its pacer is neutered in the vendored str0m (packets leave as
-        // they exist); paced at the estimate it held frames for hundreds of ms.
-        // PHOROS_BWE=0 turns the estimator off for experiments.
-        let bwe = std::env::var("PHOROS_BWE").map(|v| v != "0").unwrap_or(true);
-        if is_host && bwe { builder = builder.enable_bwe(Some(Bitrate::kbps(4_000))); }
-        let mut rtc = builder.build(Instant::now());
-        rtc.direct_api().set_ice_controlling(!is_host);
-        let candidate = Candidate::host(addr, Protocol::Udp).map_err(|_| PHOROS_ERR_NULL)?;
-        rtc.add_local_candidate(candidate);
-        Ok(rtc)
-    });
+    let built = guard(|| new_rtc(is_host, addr, lan_mtu()));
     let Ok(rtc) = built else { return std::ptr::null_mut() };
     let peer = Box::new(PhorosPeer {
         inner: Arc::new(Mutex::new(Inner {
@@ -814,7 +828,13 @@ pub unsafe extern "C" fn phoros_peer_set_ice_servers(peer: *mut PhorosPeer, json
         let urls = turn::server_urls(&servers);
         let mut inner = peer.inner.lock().map_err(|_| PHOROS_ERR_POISONED)?;
         if inner.running { return Err(PHOROS_ERR_INVALID); }
-        if !urls.is_empty() && inner.is_host { inner.rtc.direct_api().set_ice_lite(false); }
+        if !urls.is_empty() {
+            // Nothing has been negotiated yet (set_remote declares the channels and media), so
+            // the Rtc can be rebuilt at the internet datagram size.
+            let (is_host, addr) = (inner.is_host, inner.local_addr);
+            inner.rtc = new_rtc(is_host, addr, internet_mtu())?;
+            if is_host { inner.rtc.direct_api().set_ice_lite(false); }
+        }
         inner.ice_servers = urls;
         Ok(())
     }) { Ok(()) => PHOROS_OK, Err(e) => e }
