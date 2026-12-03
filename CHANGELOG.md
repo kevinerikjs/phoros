@@ -17,6 +17,9 @@ Protocol version stays 1. Additive on the wire. Two source changes for exhaustiv
 - `hostPlatform` on `pair_success` and `auth_success` (BEAM-76): `windows` from Beacon for Windows, absent from a Mac.
 - `phoros-core` builds off Apple platforms with the `rust-crypto` feature (BEAM-150), for Beacon for Windows.
 - Source changes: `ControlMessage` has a new case, `.anywhereEnable`, and `PhorosConnectionEnd` has `.pipeClosed(code:reason:)`. A switch over either that lists every case needs one more. `PeerEvent` has `.gathered(candidates:)`. `PointerEvent.Phase` has `.hover`.
+- `inputNeedsPermission` on `pair_success` and `auth_success` (`PairingMessage`, `PeerCapabilities`, `HostCapabilities`): the host's OS is dropping input until the person allows it (Accessibility on a Mac). Optional and ignorable.
+- Fixes: `PhorosWebSocketPipe` keeps its state on a serial queue of its own, so concurrent sends can't corrupt a frame. A peer with ICE servers sends 1150-byte datagrams (LAN sessions keep 1400), so video gets through TURN and smaller-MTU cellular paths.
+- PhorosCore ships with this release: the XCFramework asset of release 1.8.0 (`coreVersion` follows the package version from now on).
 - The vendored apple-cryptokit-rs asks Xcode 27's `swift build` for the native build engine, whose library links into the release XCFramework (the Swift Build engine makes its entry points local).
 
 ## 1.7.0

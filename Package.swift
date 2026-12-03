@@ -6,8 +6,8 @@ import PackageDescription
 // PhorosCore: the Rust core behind a C ABI, shipped as an XCFramework on each release.
 // PHOROS_CORE_LOCAL=1 (or an xcodeproj built with that in its environment) links the one
 // Core/build.sh just produced instead, for work on the core itself.
-let coreVersion = "1.4.2"
-let coreChecksum = "c2bf2134b581528895f9580b1919dc762499d8f8a6db155e55b24f7a03c41cdc"
+let coreVersion = "1.8.0"
+let coreChecksum = "d3dbb4856c42efd6d89942d7260be53949ce073dd86ff94830f6de91d1b66958"
 let coreFFI: Target = ProcessInfo.processInfo.environment["PHOROS_CORE_LOCAL"] != nil
     ? .binaryTarget(name: "PhorosCoreFFI", path: "Core/build/PhorosCore.xcframework")
     : .binaryTarget(name: "PhorosCoreFFI",
